@@ -4,8 +4,9 @@ Rust workspace for **CAD Mouse Studio**, a companion diagnostics and configurati
 application for the CAD Mouse MK2.
 
 > **Status:** Milestones 1 (read-only HID monitor), 2 (serial diagnostics, live
-> graphs, window statistics, CSV recording/replay) and the **LED Lighting Studio**
-> (per-LED and per-action backlight control with live ring preview) are implemented.
+> graphs, window statistics, CSV recording/replay), the **LED Lighting Studio**
+> (per-LED and per-action backlight control with live ring preview) and
+> **Milestone 3 — 3D pose view & session analysis** are implemented.
 > Later milestones are planned in [`PLAN.md`](./PLAN.md).
 
 ## Workspace layout
@@ -149,6 +150,38 @@ The **LED Lighting** tab (**LED Lighting Studio**):
 - Opening the tab or connecting sends `LED INFO`, `LED GET` and `LED WATCH ON`.
   `LED WATCH ON` is re-sent whenever the debug stream transitions from off to on,
   because the firmware disables the watch when `DBG OFF`/keepalive timeout occurs.
+
+The **Pose & Sessions** tab (**3D pose view & session analysis**, Milestone 3):
+
+- **Live HID pose:** a lightweight 3D body shows the six pose components from HID
+  report `0x01` — translation `X/Y/Z` normalized to `±350` and rotation `RX/RY/RZ`
+  displayed at `±45°` at full deflection. Each new axes report adds the current
+  position to a trail; the readout shows normalized translation, display rotation
+  and trail length. Drag any 3D canvas to orbit the camera; double-click resets it.
+  Without a device the canvas shows a "No HID device connected" placeholder.
+- **Recorded session replay:** load one or two recordings made with **Record** on
+  the Serial & Graphs tab (**Session A** and optional **Session B**). Pose samples
+  are extracted from `Position (x, y, z)` / `Orientation (rx, ry, rz)` line pairs
+  (paired within 0.25 s) or from condensed `Estimated State` rows, using the
+  original CSV values unchanged. A single shared timeline drives both sessions
+  side by side: Play/Pause, Restart, 0.5×/1×/2× speed and a seek slider. Each
+  session has its own 3D view with a decimated position trail, and the canvas
+  placeholders explain what is missing when only one session is loaded. Session
+  replay works fully offline with no mouse connected.
+- **Selected-axis plots:** checkboxes for `X`, `Y`, `Z`, `RX`, `RY`, `RZ` (plus
+  `All` / `Translation` / `Rotation` / `None` shortcuts) draw time plots for each
+  loaded session with a vertical playback cursor. `X/Y/Z` are in `mm` and
+  `RX/RY/RZ` in `deg` as recorded.
+- **Summary & comparison tables:** per-session sample count, duration, mean rate
+  and a per-channel table of min, max, peak-to-peak, mean, RMS (around zero) and
+  noise (standard deviation of first differences divided by `√2`). When both
+  sessions are loaded a `Comparison (B − A)` table reports `Δ RMS` and `Δ Noise`.
+- **Report export:** *Export report* writes a Markdown report with both session
+  tables and the optional comparison to the chosen path (`recordings/session_report.md`
+  by default), creating parent folders as needed. Export and summary statistics
+  live in `cad-mouse-core::session` and are unit-tested.
+- All pose views, plots and reports are strictly read-only; loaded recordings and
+  live HID data are never modified.
 
 ## LED serial protocol (v1)
 

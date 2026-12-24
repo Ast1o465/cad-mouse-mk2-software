@@ -23,7 +23,7 @@ Fork of [`sb-ocr/cad-mouse-mk2`](https://github.com/sb-ocr/cad-mouse-mk2) combin
 | `enclosure/` | Upstream | Original Fusion 360, STEP, and STL files (spring & shell) |
 | `pcbs/` | Upstream | Original PCB sources, BOM, Gerber, and PnP files |
 | `firmware/` | **Modified** | EKF dual-core RP2040/RP2350 firmware (**`TLI493D-A1B6`**) with opt-in `DBG ON/OFF/PING` runtime stream and runtime-configurable LED controller |
-| `software/` | **New (Rust)** | **CAD Mouse Studio** workspace (`cad-mouse-core` + `cad-mouse-studio`): HID monitor, serial diagnostics, CSV replay, LED Lighting Studio |
+| `software/` | **New (Rust)** | **CAD Mouse Studio** workspace (`cad-mouse-core` + `cad-mouse-studio`): HID monitor, serial diagnostics, CSV replay, LED Lighting Studio, 3D pose view & session analysis |
 | `NOTICE.md` | **New** | Attribution, upstream credits, and list of modified files |
 | `LICENSE` | Upstream | **CC BY-NC-SA 4.0** license (preserved intact) |
 
@@ -32,7 +32,7 @@ Fork of [`sb-ocr/cad-mouse-mk2`](https://github.com/sb-ocr/cad-mouse-mk2) combin
 ## Features — CAD Mouse Studio (`software/`)
 
 Written as a two-crate Rust workspace:
-- **`cad-mouse-core`** — hardware-independent HID/log parsers, CSV recording format, and statistics helpers (unit-testable without a mouse).
+- **`cad-mouse-core`** — hardware-independent HID/log parsers, CSV recording format, pose-session extraction/summary/report helpers, and statistics helpers (unit-testable without a mouse).
 - **`cad-mouse-studio`** — native desktop GUI built with `eframe`/`egui`.
 
 ### 1. HID Monitor (Read-Only)
@@ -55,8 +55,14 @@ Written as a two-crate Rust workspace:
 - **Base Mode & Power Transitions:** global enable, mode, colors, global brightness, step timing and wake/sleep fade durations.
 - **Profiles & Persistence:** JSON import/export, Live apply, Read from Mouse, Apply Now, Save to Flash (`/led_config.bin`), Reload Flash, Reset Defaults and a confirmed Factory Reset. Until you save, the ring behaves exactly like the default firmware.
 
-### 4. Hardware-Free Simulation
-You can test the full UI, graphs, statistics, CSV replay and the LED Lighting Studio (including the simulated LED firmware with live pixel feed) without plugging in a mouse:
+### 4. 3D Pose View & Session Analysis
+- **Live 3D Pose Indicator:** lightweight 3D body with X/Y/Z and RX/RY/RZ axes driven by live HID report `0x01` (normalized to `±350`, rotation shown at ±45°), with an orbit camera (drag to rotate, double-click to reset) and a live position trail.
+- **Session Replay & Side-by-Side Comparison:** loads one or two recorded serial CSV sessions (Session A / Session B) and replays them with a shared timeline (play/pause, restart, 0.5×/1×/2× speed, seek slider). Each session gets its own 3D view with trail; works fully offline without a mouse connected.
+- **Selected-Axis Plots & Summary:** time plots for any combination of X/Y/Z/RX/RY/RZ with a playback cursor, per-session summary tables (min, max, peak-to-peak, mean, RMS, noise) and a `B − A` comparison table.
+- **Report Export:** writes a Markdown summary report (per-channel min/max/noise/RMS plus optional `B − A` comparison) to `recordings/session_report.md` by default.
+
+### 5. Hardware-Free Simulation
+You can test the full UI, graphs, statistics, CSV replay, 3D pose view & session analysis and the LED Lighting Studio (including the simulated LED firmware with live pixel feed) without plugging in a mouse:
 ```bash
 cd software
 cargo run -p cad-mouse-studio -- --simulate          # simulate both HID and serial

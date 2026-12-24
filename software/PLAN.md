@@ -39,6 +39,7 @@ cad-mouse-core
   LED protocol parser/formatter, config model, exact ring preview renderer
   calibration/status data models
   CSV schema and replay data structures
+  pose-session extraction, summary statistics and Markdown report
   statistics helpers (mean, stddev, drift, RMS)
 
 cad-mouse-studio
@@ -47,7 +48,7 @@ cad-mouse-studio
   ring buffers and plotting (egui_plot)
   CSV recorder/player
   LED Lighting Studio (per-LED / per-action editor, live ring feed, profiles)
-  3D pose view (glam math, egui painter)
+  3D pose view & session analysis (glam math, egui painter, A/B replay, report export)
   later: calibration workflows
 ```
 
@@ -237,7 +238,7 @@ per-LED and per-action editing and a live hardware-mirroring preview.
   `LIVE: mouse hardware pixel feed (~20 Hz)` with the hardware colors, and applied
   the `CAD Cyan` preset live.
 
-### Milestone 3 (original plan) — 3D pose view and session analysis
+### Milestone 3 (original plan) — 3D pose view and session analysis (implemented, acceptance run pending)
 
 - Draw a lightweight 3D indicator from the six estimated/ HID pose components:
   translation along X/Y/Z and rotation around RX/RY/RZ.
@@ -247,6 +248,15 @@ per-LED and per-action editing and a live hardware-mirroring preview.
 
 **Acceptance:** visualization updates smoothly at HID rate, does not alter input data,
 and works during replay without a device connected.
+
+**Implementation status:** implemented in `cad-mouse-core::session` (pose extraction,
+summary statistics, Markdown report) and the **Pose & Sessions** tab
+(`cad-mouse-studio/src/pose_view.rs`). Unit tests cover line pairing, condensed
+`Estimated State` rows, CSV loading, summary math, decimated trails, playback
+controls and report writing (66 workspace tests passing, `cargo clippy -D warnings`
+and `cargo fmt --check` clean). Read-only by construction: it only reads HID reports
+and CSV files. Pending: a short interactive acceptance run on screen (live 3D
+updates + two-session replay + exported report) when it does not disturb the user.
 
 ### Milestone 4 — Versioned device protocol (requires careful firmware work)
 
@@ -301,8 +311,9 @@ HID operation is unaffected when unused.
 
 ## Immediate next step
 
-Hardware LED verification is complete (RP2040 build reflashed by the user; protocol,
-20 Hz live feed, per-LED/action edits, TEST/PREVIEW, Wake/Sleep fades, flash
-persistence and debug-stream timeout all verified on the physical mouse). Next,
-check a physical HID unplug/replug cycle on the HID monitor, then continue with the
-3D pose view milestone.
+Milestone 3 (3D pose view & session analysis) is implemented in
+`cad-mouse-core::session` and the **Pose & Sessions** tab and is covered by unit
+tests. Next, when the user is not using the PC, do a short interactive acceptance
+check (live HID 3D + trail, Session A/B replay, selected-axis plots, report export)
+and confirm a physical HID unplug/replug cycle. After that, bump to `v0.3.0`, publish
+the release, and start Milestone 4 (versioned device protocol).

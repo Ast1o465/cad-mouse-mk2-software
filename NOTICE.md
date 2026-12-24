@@ -17,4 +17,4 @@ Modified the following files to integrate with CAD Mouse Studio and the runtime-
 - `firmware/src/main.cpp` (runtime debug stream, LED serial protocol v1, live `LED LIVE` telemetry)
 
 ## Original Software (`software/`)
-- **CAD Mouse Studio** (`software/crates/cad-mouse-core`, `software/crates/cad-mouse-studio`) - companion desktop app written in Rust for HID/Serial device detection, live diagnostics, stats, CSV logging, and LED Lighting Studio (per-LED and per-action backlight editing with a live ring preview).
+- **CAD Mouse Studio** (`software/crates/cad-mouse-core`, `software/crates/cad-mouse-studio`) - companion desktop app written in Rust for HID/Serial device detection, live diagnostics, stats, CSV logging, LED Lighting Studio (per-LED and per-action backlight editing with a live ring preview), and 3D pose visualization & session analysis with summary report export.
