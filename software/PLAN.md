@@ -210,9 +210,32 @@ per-LED and per-action editing and a live hardware-mirroring preview.
 - `--simulate` verified: LED tab connects to the simulated firmware, syncs the
   snapshot, shows the live ring feed, per-LED and action editors render and presets
   apply live.
-- On real hardware (pending explicit reflash consent): ring preview matches the
-  physical mouse in real time and SET/PIX/ALL/ACT edits, TEST/PREVIEW actions and
-  Save/Reload behave identically to the simulator.
+- On real hardware (RP2040, firmware rebuilt and reflashed by the user, verified over
+  USB serial `COM3` at `115200` baud, `fw v1 | 8 LEDs | 14 actions | flash: default`):
+  - `LED INFO` / `LED GET` snapshot, strict `LED ERR` replies (`unknown_cmd`,
+    `invalid_set`, `invalid_pix`, `invalid_test`, `invalid_preview`, `invalid_watch`)
+    and 20 Hz `LED LIVE` frames (8 × 6 hex digits) while the debug stream is active.
+  - Live pixel bytes match firmware brightness math: `00A8FF` at global brightness
+    `155` → `00669B` ×8; red `FF0000` at `64` → `400000` ×8; per-LED `00FF00` at
+    pixel brightness `128` × global `64` → `002000` ×8; one `LED PIX` edit changes
+    only its slot; `LED SET`/`ALL`/`ACT` update the driven bytes immediately.
+  - `LED TEST 9` (blinking green, 2×100/100 ms) emitted four `004000` ×8 on-frames,
+    four `000000` ×8 off-frames and restored the base state; `LED PREVIEW` spinner
+    single dot (magenta, 100 ms) moved through D1→D8 (eight positions, ~800 ms) and
+    restored the base state; `LED TEST 13`/`12` faded to black over ~2.0 s and back
+    up over ~1.0 s using the factory `Sleep`/`Wake` actions.
+  - Persistence: `LED SAVE` → `saved=1`; after overwriting RAM, `LED LOAD` restored
+    the exact saved config on the LEDs; `LED RESET` returned RAM defaults while
+    keeping `saved=1`; `LED LOAD` restored the saved file again; `LED FACTORY` →
+    `saved=0` and config.h defaults in RAM, and `LED LOAD` afterwards fails; final
+    device state left on factory defaults with no `/led_config.bin`.
+  - Debug stream host timeout (`DBG PING` absent for ~3 s) prints
+    `Debug stream: OFF (host timeout)` and stops `LED LIVE`; `LED WATCH ON` +
+    `DBG ON` re-arms the feed.
+- Real-hardware UI check: the release app connected to `COM3`, synced the snapshot
+  (`Synced LED configuration from mouse. • live ring feed`), displayed
+  `LIVE: mouse hardware pixel feed (~20 Hz)` with the hardware colors, and applied
+  the `CAD Cyan` preset live.
 
 ### Milestone 3 (original plan) — 3D pose view and session analysis
 
@@ -278,10 +301,8 @@ HID operation is unaffected when unused.
 
 ## Immediate next step
 
-With explicit user consent, flash the rebuilt development firmware
-(`.pio/build/RP2040/firmware.uf2`, LED Lighting Studio protocol + runtime debug
-stream, compile-time `DEBUG_*` still `0`) and verify on the physical mouse: live
-`LED LIVE` ring feed matches the real LEDs in real time, SET/PIX/ALL/ACT edits and
-action tests behave like the simulator, and Save/Reload/Factory Reset work on
-`/led_config.bin`. Also check a physical HID unplug/replug cycle. Otherwise continue
-with the 3D pose view milestone.
+Hardware LED verification is complete (RP2040 build reflashed by the user; protocol,
+20 Hz live feed, per-LED/action edits, TEST/PREVIEW, Wake/Sleep fades, flash
+persistence and debug-stream timeout all verified on the physical mouse). Next,
+check a physical HID unplug/replug cycle on the HID monitor, then continue with the
+3D pose view milestone.
