@@ -180,6 +180,17 @@ The **Pose & Sessions** tab (**3D pose view & session analysis**, Milestone 3):
   tables and the optional comparison to the chosen path (`recordings/session_report.md`
   by default), creating parent folders as needed. Export and summary statistics
   live in `cad-mouse-core::session` and are unit-tested.
+- **Headless report mode (no window):** the same report can be generated from a
+  terminal, which is handy for scripts and batch comparisons:
+
+  ```powershell
+  cargo run -p cad-mouse-studio -- --report recordings/session_a.csv
+  cargo run -p cad-mouse-studio -- --report recordings/session_a.csv --compare recordings/session_b.csv --out recordings/session_report.md
+  ```
+
+  Without `--out` the Markdown is printed to stdout (exit code `0`); invalid
+  arguments or unreadable/pose-less CSVs print `error: ...` to stderr and exit
+  with code `2`. `--help` prints the GUI and report-mode options.
 - All pose views, plots and reports are strictly read-only; loaded recordings and
   live HID data are never modified.
 

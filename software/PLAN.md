@@ -49,6 +49,7 @@ cad-mouse-studio
   CSV recorder/player
   LED Lighting Studio (per-LED / per-action editor, live ring feed, profiles)
   3D pose view & session analysis (glam math, egui painter, A/B replay, report export)
+  headless report CLI (--report / --compare / --out)
   later: calibration workflows
 ```
 
@@ -251,12 +252,18 @@ and works during replay without a device connected.
 
 **Implementation status:** implemented in `cad-mouse-core::session` (pose extraction,
 summary statistics, Markdown report) and the **Pose & Sessions** tab
-(`cad-mouse-studio/src/pose_view.rs`). Unit tests cover line pairing, condensed
+(`cad-mouse-studio/src/pose_view.rs`), plus a headless
+`--report <csv> [--compare <csv>] [--out <md>]` mode (`cad-mouse-studio/src/cli.rs`)
+that generates the report without opening a window. `cad-mouse-core::session`
+also provides `PoseSession::load_csv` with typed errors for missing/invalid CSV
+files or recordings without pose rows. Unit tests cover line pairing, condensed
 `Estimated State` rows, CSV loading, summary math, decimated trails, playback
-controls and report writing (66 workspace tests passing, `cargo clippy -D warnings`
-and `cargo fmt --check` clean). Read-only by construction: it only reads HID reports
-and CSV files. Pending: a short interactive acceptance run on screen (live 3D
-updates + two-session replay + exported report) when it does not disturb the user.
+controls, report writing and CLI argument/error handling (71 workspace tests
+passing, `cargo clippy -D warnings` and `cargo fmt --check` clean). The headless
+report was verified end-to-end on a 160-sample, 20 Hz synthetic recording pair
+(Session A/B, comparison table and Markdown file output). Pending: a short
+interactive GUI acceptance run on screen (live 3D updates + two-session replay +
+exported report) when it does not disturb the user.
 
 ### Milestone 4 — Versioned device protocol (requires careful firmware work)
 

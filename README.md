@@ -60,6 +60,7 @@ Written as a two-crate Rust workspace:
 - **Session Replay & Side-by-Side Comparison:** loads one or two recorded serial CSV sessions (Session A / Session B) and replays them with a shared timeline (play/pause, restart, 0.5×/1×/2× speed, seek slider). Each session gets its own 3D view with trail; works fully offline without a mouse connected.
 - **Selected-Axis Plots & Summary:** time plots for any combination of X/Y/Z/RX/RY/RZ with a playback cursor, per-session summary tables (min, max, peak-to-peak, mean, RMS, noise) and a `B − A` comparison table.
 - **Report Export:** writes a Markdown summary report (per-channel min/max/noise/RMS plus optional `B − A` comparison) to `recordings/session_report.md` by default.
+- **Headless Report Mode:** `cad-mouse-studio --report <session.csv> [--compare <session_b.csv>] [--out <report.md>]` generates the same report without opening a window or touching any device (prints to stdout unless `--out` is given); `--help` lists all options.
 
 ### 5. Hardware-Free Simulation
 You can test the full UI, graphs, statistics, CSV replay, 3D pose view & session analysis and the LED Lighting Studio (including the simulated LED firmware with live pixel feed) without plugging in a mouse:
