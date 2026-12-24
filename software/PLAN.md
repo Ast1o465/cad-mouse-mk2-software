@@ -240,7 +240,7 @@ per-LED and per-action editing and a live hardware-mirroring preview.
   `LIVE: mouse hardware pixel feed (~20 Hz)` with the hardware colors, and applied
   the `CAD Cyan` preset live.
 
-### Milestone 3 (original plan) — 3D pose view and session analysis (implemented, acceptance run pending)
+### Milestone 3 (original plan) — 3D pose view and session analysis (implemented, accepted 2026-12-24)
 
 - Draw a lightweight 3D indicator from the six estimated/ HID pose components:
   translation along X/Y/Z and rotation around RX/RY/RZ.
@@ -262,9 +262,23 @@ files or recordings without pose rows. Unit tests cover line pairing, condensed
 controls, report writing and CLI argument/error handling (91 workspace tests
 passing, `cargo clippy -D warnings` and `cargo fmt --check` clean). The headless
 report was verified end-to-end on a 160-sample, 20 Hz synthetic recording pair
-(Session A/B, comparison table and Markdown file output). Pending: a short
-interactive GUI acceptance run on screen (live 3D updates + two-session replay +
-exported report) when it does not disturb the user.
+(Session A/B, comparison table and Markdown file output).
+
+**Interactive GUI acceptance (2026-12-24, release `0.2.0` build, `--simulate`):**
+- Pose & Sessions live view: green HID feed, 3D gizmo with orbit/axes and a live
+  position trail (`1500 point(s)`) updating without a device.
+- Loaded synthetic Session A and Session B (`160 pose sample(s), 7.95 s.` each);
+  shared timeline replay showed both 3D views with trails and axis readouts.
+- Play/pause/restart and speed controls verified: pause held at `1.64 / 7.95 s`,
+  restart reset and resumed, `2.0x` advanced playback.
+- Selected-axis checkboxes and grouped plot buttons verified: `X/Y/Z` plots,
+  `Rotation` → RX/RY/RZ plots, `All` restored all six; summary and `B − A`
+  comparison tables matched the CLI report values.
+- Markdown export from the GUI (`C:\Users\Ast1o\AppData\Local\Temp\opencode\phase0_gui_report.md`)
+  was byte-identical to the headless `--report` output (`session_report_cli.md`),
+  and the status line confirmed `Summary report written to ...`.
+- Acceptance screenshots/evidence kept in the session temp area (`phase0_*.png`,
+  `phase0_gui_report.md`); no firmware or calibration data touched.
 
 ### Milestone 4 — Versioned device protocol (design & host model implemented, firmware pending)
 
@@ -349,13 +363,14 @@ green (91 workspace tests); the workspace version is still `0.2.0`. The order
 below reflects dependencies and the user gates: opening the GUI, editing/building
 a separate development firmware, and touching real hardware.
 
-### Phase 0 — Close Milestone 3 and release v0.3.0 (needs user permission to open the GUI)
+### Phase 0 — Close Milestone 3 and release v0.3.0 (GUI accepted 2026-12-24; physical HID reconnect pending)
 
 1. Brief interactive acceptance of **Pose & Sessions**: `--simulate` live 3D pose
    and trail, Session A/B CSV load and replay, selected-axis plots, comparison
    table, Markdown export. The GUI is never launched without the user's go-ahead.
+   *(Done 2026-12-24; results recorded under Milestone 3 above.)*
 2. Physical HID unplug/replug cycle to confirm the worker resets state and
-   recovers after reconnect.
+   recovers after reconnect. *(Pending.)*
 3. Then bump the workspace to `0.3.0`, update docs/version references, run
    `cargo test --workspace`, `cargo clippy --workspace --all-targets -- -D warnings`,
    `cargo fmt --all -- --check`, commit, push annotated tag `v0.3.0`, and verify
