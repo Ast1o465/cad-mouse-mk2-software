@@ -312,9 +312,12 @@ in [`PROTOCOL.md`](./PROTOCOL.md). In short:
   `cad-mouse-core::proto_client` adds the transport-agnostic request/reply state
   machine (sequence numbers, one in-flight request, 500 ms timeout, reply matching
   and typed `INFO`/`STATUS`/`CAL STATUS`/`CAL READ` parsers, plus a mock-device
-  exchange test). `Command::is_mutating()` / `ProtocolClient::begin` mark and
-  reject mutating commands unless the explicit `begin_confirmed` path is used after
-  user confirmation.
+  exchange test). `cad-mouse-core::proto_calibration` adds CRC-32, chunked backup
+  request planning, verified backup assembly and restore plan generation
+  (`CAL STAGE BEGIN` + sequential writes + `COMMIT`), with mock-device
+  backup/restore tests. `Command::is_mutating()` / `ProtocolClient::begin` mark
+  and reject mutating commands unless the explicit `begin_confirmed` path is
+  used after user confirmation.
 - **No `CADM` firmware handler exists yet** (firmware work starts on a separate
   development build and is flashed only with explicit consent), and the GUI/serial
   worker does not send `CADM` commands yet. Existing `DBG ...` / `LED ...` behavior

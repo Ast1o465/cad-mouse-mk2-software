@@ -259,7 +259,7 @@ that generates the report without opening a window. `cad-mouse-core::session`
 also provides `PoseSession::load_csv` with typed errors for missing/invalid CSV
 files or recordings without pose rows. Unit tests cover line pairing, condensed
 `Estimated State` rows, CSV loading, summary math, decimated trails, playback
-controls, report writing and CLI argument/error handling (87 workspace tests
+controls, report writing and CLI argument/error handling (91 workspace tests
 passing, `cargo clippy -D warnings` and `cargo fmt --check` clean). The headless
 report was verified end-to-end on a 160-sample, 20 Hz synthetic recording pair
 (Session A/B, comparison table and Markdown file output). Pending: a short
@@ -286,7 +286,12 @@ mock device): sequence allocation with wrap and no zero, one in-flight request,
 500 ms timeout, `begin` refusing mutating commands unless `begin_confirmed` is
 used after user confirmation, line routing that ignores debug/LED lines, reply
 matching by sequence and command name, and typed parsers for `INFO`, `STATUS`,
-`CAL STATUS` and `CAL READ`. Workspace total: 87 tests (68 core + 19 studio).
+`CAL STATUS` and `CAL READ`. `cad-mouse-core::proto_calibration` adds the CRC-32
+implementation, chunked backup request planning, `assemble_backup` verification
+and `build_restore_plan` (BEGIN + sequential WRITE chunks + COMMIT); its 4 unit
+tests run a full two-way mock-device backup/restore exchange, including
+tampered-CRC, incomplete-commit and abort cases that leave the existing
+calibration bytes unchanged. Workspace total: 91 tests (72 core + 19 studio).
 The firmware handler and host serial-worker/GUI integration have **not** been
 started; no CADM firmware was built or flashed and the stable firmware is
 untouched. Firmware work needs explicit user consent for a separate development

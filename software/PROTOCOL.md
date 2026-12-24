@@ -371,6 +371,31 @@ corrupt-reply classification, sequence wrap, protocol violations, and all typed
 parsers including malformed-field rejection). The module performs no I/O and is
 not yet connected to the serial worker or GUI.
 
+`software/crates/cad-mouse-core/src/proto_calibration.rs` adds the pure
+calibration-transfer helpers:
+
+- `crc32` — standard IEEE 802.3 / zlib CRC-32 (test vector
+  `crc32(b"123456789") = 0xCBF43926`) used for `CAL STATUS` / `CAL READ` /
+  `CAL STAGE BEGIN`.
+- `build_backup_requests(total_bytes)` — sequential `CAL READ` requests in
+  `1..=64`-byte chunks for a calibration file.
+- `assemble_backup(&[CalReadReply])` — verifies contiguous offsets, consistent
+  `total`/`crc32`, chunk lengths, complete coverage and the final CRC-32, then
+  returns the reassembled bytes.
+- `build_restore_plan(image)` — validates the image size and returns
+  `RestorePlan { total_bytes, crc32, commands }` containing `CAL STAGE BEGIN`,
+  sequential `CAL STAGE WRITE` chunks and `CAL STAGE COMMIT`; every command in
+  the plan is mutating and must go through `begin_confirmed` after user
+  confirmation.
+
+Its 4 unit tests include an end-to-end two-way mock-device exchange over the
+actual encoded frames: `CAL STATUS` → chunked backup `CAL READ` → verified
+`assemble_backup`; restore planning and confirmed staged upload → verified
+commit; tampered-CRC, incomplete-commit and abort cases all leaving the mock
+device's existing calibration bytes unchanged; and invalid image/backup
+rejection. Workspace total is 91 tests (72 core + 19 studio); these tests are
+host-model tests only — no hardware has run the protocol yet.
+
 ## Coexistence with the current firmware serial interface
 
 - The existing listener in `firmware/src/main.cpp` already assembles lines up to
@@ -421,4 +446,6 @@ not runtime-editable.
 Acceptance for Milestone 4 (from `PLAN.md`): two-way protocol tests with a mock
 transport; on hardware, every mutating command is confirmed by the user, a backup
 is read back and verified, and a failed restore leaves the existing calibration
-intact. Hardware testing happens only with explicit user consent.
+intact. The mock-transport part is covered by the host-model unit tests
+(`proto_client` and `proto_calibration`); hardware testing happens only with
+explicit user consent.
