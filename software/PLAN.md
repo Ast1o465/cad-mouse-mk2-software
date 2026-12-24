@@ -37,6 +37,7 @@ cad-mouse-core
   hid protocol types and report parsing
   serial debug-log line parser
   LED protocol parser/formatter, config model, exact ring preview renderer
+  CADM v1 versioned device protocol host model (frames, CRC-16, command validation)
   calibration/status data models
   CSV schema and replay data structures
   pose-session extraction, summary statistics and Markdown report
@@ -258,18 +259,31 @@ that generates the report without opening a window. `cad-mouse-core::session`
 also provides `PoseSession::load_csv` with typed errors for missing/invalid CSV
 files or recordings without pose rows. Unit tests cover line pairing, condensed
 `Estimated State` rows, CSV loading, summary math, decimated trails, playback
-controls, report writing and CLI argument/error handling (71 workspace tests
+controls, report writing and CLI argument/error handling (79 workspace tests
 passing, `cargo clippy -D warnings` and `cargo fmt --check` clean). The headless
 report was verified end-to-end on a 160-sample, 20 Hz synthetic recording pair
 (Session A/B, comparison table and Markdown file output). Pending: a short
 interactive GUI acceptance run on screen (live 3D updates + two-session replay +
 exported report) when it does not disturb the user.
 
-### Milestone 4 — Versioned device protocol (requires careful firmware work)
+### Milestone 4 — Versioned device protocol (design & host model implemented, firmware pending)
 
 Only start after Milestones 1–3 are useful and a fresh backup of the stable firmware
 exists. Design the protocol first, then implement it on a separate development build;
 never flash automatically.
+
+**Status notes:** protocol `CADM v1` is specified in [`PROTOCOL.md`](./PROTOCOL.md)
+and its host-side model is implemented in `cad-mouse-core::proto` (8 unit tests):
+`CADM v1 <seq> <body> *<CRC16>` frames with CRC-16/CCITT-FALSE, single ASCII-space
+tokenization, 256-byte line / 64-byte chunk / 4096-byte restore limits, `OK`/`ERR`
+replies with `key=value` fields, strict `decode_line` validation, documented error
+codes, and `Command::is_mutating()` separating read-only `PING`, `INFO`, `STATUS`,
+`CAL STATUS`, `CAL READ` from mutating `CAL START` and the sequential
+`CAL STAGE BEGIN/WRITE/COMMIT/ABORT` restore flow. All wire examples in
+`PROTOCOL.md` are asserted by tests. The firmware handler and host serial-worker/GUI
+integration have **not** been started; no CADM firmware was built or flashed and the
+stable firmware is untouched. Firmware work needs explicit user consent for a
+separate development build; mutating commands will require a confirmation dialog.
 
 Protocol requirements:
 
@@ -320,7 +334,16 @@ HID operation is unaffected when unused.
 
 Milestone 3 (3D pose view & session analysis) is implemented in
 `cad-mouse-core::session` and the **Pose & Sessions** tab and is covered by unit
-tests. Next, when the user is not using the PC, do a short interactive acceptance
-check (live HID 3D + trail, Session A/B replay, selected-axis plots, report export)
-and confirm a physical HID unplug/replug cycle. After that, bump to `v0.3.0`, publish
-the release, and start Milestone 4 (versioned device protocol).
+tests. Milestone 4's `CADM v1` protocol design and host-side frame/command model are
+also in place (`software/PROTOCOL.md`, `cad-mouse-core::proto`).
+
+Next steps:
+
+1. When the user is not using the PC, do a short interactive acceptance check of the
+   **Pose & Sessions** tab (live HID 3D + trail, Session A/B replay, selected-axis
+   plots, report export) and confirm a physical HID unplug/replug cycle. After that,
+   bump to `v0.3.0` and publish the release.
+2. With the user's consent, add the `CADM v1` handler to the development firmware on
+   a separate build (read-only queries first, then the staged restore manager), test
+   it with a mock transport, and only then integrate it into the host serial worker
+   and confirmation-gated UI. No automatic flashing or automatic mutating commands.

@@ -107,6 +107,9 @@ The LED command set uses strict single-space tokenization, exact field counts, `
 - Existing HID reports, button behavior, calibration logic, and saved calibration data remain unchanged. LED settings only change when sent with `LED SET/PIX/ALL/ACT/...` and are only persisted to flash with an explicit `LED SAVE`.
 - Nothing is flashed automatically by CAD Mouse Studio.
 
+### Versioned Device Protocol (`CADM v1`, design + host model)
+The next protocol layer for calibration/status operations is `CADM v1` — checksummed ASCII frames (`CADM v1 <seq> <body> *<CRC16>`) with read-only queries (`PING`, `INFO`, `STATUS`, `CAL STATUS`, `CAL READ`) and confirmation-gated mutating commands (`CAL START`, staged `CAL STAGE BEGIN/WRITE/COMMIT/ABORT` restore). The full specification and wire examples are in [`software/PROTOCOL.md`](software/PROTOCOL.md); the host-side frame/command model is implemented and unit-tested in `cad-mouse-core::proto`. **Firmware support is not implemented yet** — no CADM handler has been built or flashed, the stable firmware is untouched, and nothing in the app sends CADM commands automatically.
+
 ---
 
 ## Getting Started

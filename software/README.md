@@ -7,6 +7,8 @@ application for the CAD Mouse MK2.
 > graphs, window statistics, CSV recording/replay), the **LED Lighting Studio**
 > (per-LED and per-action backlight control with live ring preview) and
 > **Milestone 3 — 3D pose view & session analysis** are implemented.
+> Milestone 4's `CADM v1` device protocol design and host-side model are in
+> [`PROTOCOL.md`](./PROTOCOL.md) (firmware handler pending).
 > Later milestones are planned in [`PLAN.md`](./PLAN.md).
 
 ## Workspace layout
@@ -15,6 +17,7 @@ application for the CAD Mouse MK2.
 software/
 ├── Cargo.toml                     # workspace manifest and shared dependencies
 ├── PLAN.md                        # phased development plan and acceptance criteria
+├── PROTOCOL.md                    # CADM v1 versioned device protocol design
 └── crates/
     ├── cad-mouse-core/            # hardware-independent protocol and data helpers
     └── cad-mouse-studio/          # native desktop application (eframe/egui)
@@ -292,6 +295,27 @@ this on the mouse, build with PlatformIO (`pio run -e RP2040` or `-e RP2350`) an
 flash the resulting `.uf2` only with explicit consent;
 `firmware/Stable_Firmware_RP2040/` is untouched.
 
+## Device protocol `CADM v1` (design, host model only)
+
+The planned versioned protocol for calibration and status operations is specified
+in [`PROTOCOL.md`](./PROTOCOL.md). In short:
+
+- ASCII lines `CADM v1 <seq> <body> *<CRC16>` (CRC-16/CCITT-FALSE) with
+  `OK <COMMAND> key=value...` or `ERR <error_code> [detail]` replies; requests and
+  replies are correlated by sequence number (`0` is reserved for device-originated
+  frame errors).
+- Read-only commands `PING`, `INFO`, `STATUS`, `CAL STATUS`, `CAL READ`; mutating
+  commands `CAL START` and the staged restore flow `CAL STAGE BEGIN/WRITE/COMMIT/ABORT`
+  (sequential chunks up to 64 bytes, size and CRC-32 validated before
+  `/calibration.bin` is replaced, existing file kept intact on any failure).
+- `cad-mouse-core::proto` implements the host-side frame/command model and tests;
+  `Command::is_mutating()` marks commands that may only run after explicit user
+  confirmation.
+- **No `CADM` firmware handler exists yet** (firmware work starts on a separate
+  development build and is flashed only with explicit consent), and the GUI/serial
+  worker does not send `CADM` commands yet. Existing `DBG ...` / `LED ...` behavior
+  is unchanged.
+
 Other useful commands:
 
 ```powershell
@@ -315,3 +339,8 @@ cargo clippy --workspace --all-targets
   `/led_config.bin` the firmware behaves exactly like the defaults in `config.h`.
 - Any future calibration, configuration or firmware-update feature must be explicit,
   versioned and confirmed by the user before it changes data on the board.
+- `CADM v1` mutating commands (`CAL START`, `CAL STAGE ...`) are marked
+  `is_mutating()` in `cad-mouse-core::proto`; no firmware handler is built yet and
+  nothing in the app sends them. When implemented they must sit behind explicit
+  confirmation, never run on connect/startup, and leave an existing
+  `/calibration.bin` byte-for-byte intact on any failure.
