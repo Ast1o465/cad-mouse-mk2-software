@@ -1,4 +1,4 @@
-name: Build & Release CAD Mouse Studio
+name: Build & Release CAD Mouse MK2
 
 on:
   push:
@@ -10,8 +10,8 @@ permissions:
   contents: write
 
 jobs:
-  build:
-    name: Build (${{ matrix.target_name }})
+  build-software:
+    name: Software (${{ matrix.target_name }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -55,18 +55,59 @@ jobs:
         shell: bash
         run: cp "${{ matrix.bin_path }}" "${{ matrix.asset_name }}"
 
-      - name: Upload artifact
+      - name: Upload software artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.asset_name }}
+          path: ${{ matrix.asset_name }}
+
+  build-firmware:
+    name: Firmware (${{ matrix.env }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - env: RP2040
+            asset_name: cad-mouse-mk2-rp2040-tli493d-a1b6.uf2
+          - env: RP2350
+            asset_name: cad-mouse-mk2-rp2350-tli493d-a1b6.uf2
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Cache PlatformIO
+        uses: actions/cache@v4
+        with:
+          path: ~/.platformio
+          key: pio-${{ runner.os }}-${{ matrix.env }}-${{ hashFiles('platformio.ini') }}
+
+      - name: Install PlatformIO
+        run: pip install --upgrade platformio
+
+      - name: Build firmware (${{ matrix.env }})
+        run: pio run -e ${{ matrix.env }}
+
+      - name: Copy UF2 for release
+        run: cp ".pio/build/${{ matrix.env }}/firmware.uf2" "${{ matrix.asset_name }}"
+
+      - name: Upload firmware artifact
         uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.asset_name }}
           path: ${{ matrix.asset_name }}
 
   release:
-    needs: build
+    needs: [build-software, build-firmware]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
-      - name: Download built artifacts
+      - name: Download all artifacts
         uses: actions/download-artifact@v4
         with:
           path: dist
