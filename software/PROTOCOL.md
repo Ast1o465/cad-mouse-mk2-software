@@ -130,7 +130,11 @@ Firmware, board and capability identification. Required reply fields:
 | `caps` | Comma-separated capability tokens; unknown tokens are ignored by the host. |
 
 Capability tokens planned for v1: `debug_stream`, `led`, `cal_status`, `cal_read`,
-`cal_start`, `cal_stage`. A host must check `caps` before offering a workflow that
+`cal_start`, `cal_stage`. The request/reply client state machine lives in
+`cad-mouse-core::proto_client` (sequence allocation/wrap, one in-flight request,
+500 ms timeout, explicit confirmation gate for mutating commands, reply matching
+and typed `INFO`/`STATUS`/`CAL STATUS`/`CAL READ` parsers, covered by 8
+mock-transport unit tests). A host must check `caps` before offering a workflow that
 needs those commands.
 
 ### `STATUS` (RO)
@@ -338,10 +342,34 @@ CADM v1 0 ERR bad_checksum *3324
 - `parse_fields` for strict `key=value` reply fields and the `error_codes`
   constants
 
-It performs no I/O and is not yet wired to the serial worker or GUI. All 8 unit
+It performs no I/O and is not yet wired to the serial worker or GUI. Its 8 unit
 tests cover the standard CRC vector, round-tripping every command variant,
 documented example frames, OK/ERR field and detail decoding, malformed/corrupt
 frame rejection, argument validation and the read-only/mutating classification.
+
+`software/crates/cad-mouse-core/src/proto_client.rs` adds a transport-agnostic
+request/reply state machine on top of the frame model:
+
+- `ProtocolClient::begin` frames read-only commands and refuses mutating commands
+  with `ClientError::ConfirmationRequired`; only `ProtocolClient::begin_confirmed`
+  (called from an explicit user-confirmed UI action) lets a mutating command
+  through.
+- One request may be in flight at a time; sequence numbers start at `1`, wrap
+  from `65535` to `1` and never use `0`. `REPLY_TIMEOUT_MS = 500`; the caller
+  polls `poll_timeout(now_ms)` to learn when a request expired.
+- `handle_line` ignores non-`CADM` lines (debug log, `LED ...`), validates frames,
+  matches `OK`/`ERR` replies by sequence number and requested command name, keeps
+  the pending request on corrupt/sequence-0 frames, and clears it on a matched
+  reply, matched error, protocol violation or timeout.
+- Typed parsers `parse_info`, `parse_status`, `parse_cal_status` (including
+  optional last-run statistics) and `parse_cal_read` validate the documented
+  reply fields and `CAL READ` chunk bounds.
+
+Its 8 unit tests drive a mock device over encoded request/reply frames (read-only
+exchange with interleaved log lines, mutating-command gate, error/timeout/stale/
+corrupt-reply classification, sequence wrap, protocol violations, and all typed
+parsers including malformed-field rejection). The module performs no I/O and is
+not yet connected to the serial worker or GUI.
 
 ## Coexistence with the current firmware serial interface
 

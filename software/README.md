@@ -308,9 +308,13 @@ in [`PROTOCOL.md`](./PROTOCOL.md). In short:
   commands `CAL START` and the staged restore flow `CAL STAGE BEGIN/WRITE/COMMIT/ABORT`
   (sequential chunks up to 64 bytes, size and CRC-32 validated before
   `/calibration.bin` is replaced, existing file kept intact on any failure).
-- `cad-mouse-core::proto` implements the host-side frame/command model and tests;
-  `Command::is_mutating()` marks commands that may only run after explicit user
-  confirmation.
+- `cad-mouse-core::proto` implements the host-side frame/command model and
+  `cad-mouse-core::proto_client` adds the transport-agnostic request/reply state
+  machine (sequence numbers, one in-flight request, 500 ms timeout, reply matching
+  and typed `INFO`/`STATUS`/`CAL STATUS`/`CAL READ` parsers, plus a mock-device
+  exchange test). `Command::is_mutating()` / `ProtocolClient::begin` mark and
+  reject mutating commands unless the explicit `begin_confirmed` path is used after
+  user confirmation.
 - **No `CADM` firmware handler exists yet** (firmware work starts on a separate
   development build and is flashed only with explicit consent), and the GUI/serial
   worker does not send `CADM` commands yet. Existing `DBG ...` / `LED ...` behavior

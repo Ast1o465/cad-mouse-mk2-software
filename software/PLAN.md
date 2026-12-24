@@ -259,7 +259,7 @@ that generates the report without opening a window. `cad-mouse-core::session`
 also provides `PoseSession::load_csv` with typed errors for missing/invalid CSV
 files or recordings without pose rows. Unit tests cover line pairing, condensed
 `Estimated State` rows, CSV loading, summary math, decimated trails, playback
-controls, report writing and CLI argument/error handling (79 workspace tests
+controls, report writing and CLI argument/error handling (87 workspace tests
 passing, `cargo clippy -D warnings` and `cargo fmt --check` clean). The headless
 report was verified end-to-end on a 160-sample, 20 Hz synthetic recording pair
 (Session A/B, comparison table and Markdown file output). Pending: a short
@@ -280,10 +280,17 @@ replies with `key=value` fields, strict `decode_line` validation, documented err
 codes, and `Command::is_mutating()` separating read-only `PING`, `INFO`, `STATUS`,
 `CAL STATUS`, `CAL READ` from mutating `CAL START` and the sequential
 `CAL STAGE BEGIN/WRITE/COMMIT/ABORT` restore flow. All wire examples in
-`PROTOCOL.md` are asserted by tests. The firmware handler and host serial-worker/GUI
-integration have **not** been started; no CADM firmware was built or flashed and the
-stable firmware is untouched. Firmware work needs explicit user consent for a
-separate development build; mutating commands will require a confirmation dialog.
+`PROTOCOL.md` are asserted by tests. On top of that, `cad-mouse-core::proto_client`
+provides the transport-agnostic request/reply state machine (8 unit tests with a
+mock device): sequence allocation with wrap and no zero, one in-flight request,
+500 ms timeout, `begin` refusing mutating commands unless `begin_confirmed` is
+used after user confirmation, line routing that ignores debug/LED lines, reply
+matching by sequence and command name, and typed parsers for `INFO`, `STATUS`,
+`CAL STATUS` and `CAL READ`. Workspace total: 87 tests (68 core + 19 studio).
+The firmware handler and host serial-worker/GUI integration have **not** been
+started; no CADM firmware was built or flashed and the stable firmware is
+untouched. Firmware work needs explicit user consent for a separate development
+build; mutating commands will require a confirmation dialog.
 
 Protocol requirements:
 
