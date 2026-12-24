@@ -1,0 +1,15 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/cad-mouse-core",
+    "crates/cad-mouse-studio",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "CC-BY-NC-SA-4.0"
+
+[workspace.lints.cargo]
+# The scaffold declares the dependencies planned for the first milestones.
+unused_dependencies = "allow"

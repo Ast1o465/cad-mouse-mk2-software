@@ -1,0 +1,24 @@
+[package]
+name = "cad-mouse-studio"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow = "1.0.105"
+cad-mouse-core = { path = "../cad-mouse-core" }
+csv = "1.4.0"
+eframe = { version = "0.38.1", default-features = false, features = ["default_fonts", "glow"] }
+egui_plot = "0.39.0"
+glam = "0.34.4"
+hidapi = "2.6.7"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+serialport = "4.10.1"
+thiserror = "2.0.24"
+toml = "1.2.3"
+tracing = "0.1.45"
+tracing-subscriber = "0.3.24"

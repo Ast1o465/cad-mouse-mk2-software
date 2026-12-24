@@ -1,0 +1,237 @@
+# CAD Mouse Studio — Development Plan
+
+## Purpose
+
+Build a native Rust companion application that makes the CAD Mouse MK2 easier to
+inspect, calibrate and tune without guesswork, while keeping the working firmware
+stable.
+
+Primary use cases:
+
+1. See what the mouse actually sends over USB HID in real time.
+2. Inspect raw magnetic sensor readings, estimated pose and calibration statistics
+   from the firmware debug log.
+3. Record and replay sessions to tune the filter without repeated reflashing.
+4. Add calibration and configuration workflows only after a safe, versioned firmware
+   protocol exists.
+
+## Guiding constraints
+
+- **Read-only first.** Milestones 1 and 2 must work without changing the firmware.
+- **Do not break a working mouse.** The stable RP2040 build and existing
+  `calibration.bin` on the board are treated as user data.
+- **Explicit actions only.** Calibration reset, calibration overwrite, config write
+  and firmware update must require a clear user action and confirmation.
+- **Hardware-independent core.** Protocol parsing and data formats live in
+  `cad-mouse-core` and are covered by unit tests; GUI code lives in
+  `cad-mouse-studio`.
+- **No blocking I/O in the UI thread.** HID and serial readers run in worker threads
+  and send bounded messages to the UI.
+- **Validate before writing.** Any value written to firmware storage must have range
+  checks and a factory-reset path.
+
+## Architecture
+
+```text
+cad-mouse-core
+  hid protocol types and report parsing
+  serial debug-log line parser
+  calibration/status data models
+  CSV schema and replay data structures
+  statistics helpers (mean, stddev, drift, RMS)
+
+cad-mouse-studio
+  eframe/egui desktop UI
+  HID worker (hidapi) and serial worker (serialport)
+  ring buffers and plotting (egui_plot)
+  CSV recorder/player
+  3D pose view (glam math, egui painter)
+  later: versioned command protocol and config editor
+```
+
+### Known firmware facts relevant to the host app
+
+- HID report descriptor is a Generic Desktop Multi-axis Controller.
+- Report `0x01`: six signed 16-bit axes in the order `X, Y, Z, RX, RY, RZ`.
+- Report `0x03`: two button bits plus padding.
+- Current `AXIS_LIMIT` is `350`, so axis values are in `[-350, +350]`.
+- Axes reports are sent on change (and periodically at 50 ms when non-zero), so
+  "no new report" at rest is normal and must not be shown as an error.
+- USB serial runs at `115200` baud in current debug builds. Debug categories are
+  compiled in or out by `DEBUG_*` flags in `firmware/include/config.h`.
+- Existing calibration is loaded from `/calibration.bin`; when it loads, fresh
+  calibration code (and its serial messages) does not run.
+
+## Milestones
+
+### Milestone 0 — Toolchain and scaffold (complete)
+
+- Rust stable GNU toolchain installed with `rustup`.
+- Cargo workspace with `cad-mouse-core` and `cad-mouse-studio` crates.
+- GUI stack builds successfully on Windows with the installed toolchain.
+- Documentation and `.gitignore` in place.
+
+**Acceptance:** `cargo build --workspace` succeeds and the placeholder window starts.
+
+### Milestone 1 — Read-only HID monitor (implemented)
+
+- Enumerate HID devices and identify the mouse by HID usage/usage page and report
+  descriptor rather than relying on a hard-coded VID/PID.
+- Open the device, read report `0x01` and `0x03`, parse them in `cad-mouse-core`.
+- Show numeric values and bar indicators for all six axes, button state, and a
+  measured report rate.
+- Handle unplug/replug gracefully without freezing the UI; allow manual reconnect.
+- Keep raw report bytes visible for debugging.
+
+**Acceptance:**
+- Unit tests cover valid, short and malformed reports.
+- At rest axes are near zero; full deflection approaches `±350`.
+- Buttons report the expected bits.
+- Unplugging and reconnecting the mouse does not crash the app.
+
+**Status notes:**
+- Report parsing (`cad-mouse-core::hid`) has 14 unit tests for valid, signed,
+  short, unknown, empty and padded reports plus report-descriptor parsing.
+- Verified on connected hardware: device found by usage page/usage, descriptor IDs
+  `0x01`/`0x03` recognized, 13-byte axes reports parsed at ~225 Hz with zero parse
+  errors, axes displayed numerically and as bars.
+- Full `±350` deflection and button bits `0x01`/`0x02` were verified through the
+  built-in `--simulate` scripted timeline; physical full-deflection and button capture
+  depends on moving the knob/pressing the buttons during a session.
+- Disconnect/Connect was verified in simulation. The background HID read error path
+  resets state and rescans on unplug, but a physical unplug/replug cycle has not yet
+  been performed.
+
+### Milestone 2 — Serial diagnostics and CSV recording (implemented, no firmware changes)
+
+- List available serial ports and connect at `115200`.
+- Buffer incoming bytes and split complete lines; never assume one USB packet equals
+  one line.
+- Parse the existing firmware log lines, including:
+  - `Raw Sensor Data: ...` (9 values)
+  - `Orientation`, `Velocity`, `Angular Velocity`
+  - `Estimated State`, `Position`
+  - `Calibration samples`, `max axis stddev`, `initial/final model RMS error`
+- Show live plots for raw channels and estimated pose/velocity.
+- Compute window statistics: mean, standard deviation, peak-to-peak range and drift.
+- Record parsed samples and raw lines to CSV; open and replay recorded sessions.
+- Show a clear hint when debug output is disabled in firmware.
+
+**Acceptance:**
+- Parser is tested against real captured logs and truncated/partial lines.
+- CSV write → read round-trip preserves samples.
+- Recording runs with bounded memory over a multi-minute session.
+- No firmware or calibration data is modified.
+
+**Status notes:**
+- `cad-mouse-core` now has `log` (incremental `LineSplitter`, strict finite-value
+  `parse_log_line` for all firmware log/calibration lines), `stats` (`WindowStats`
+  mean/stddev/peak-to-peak/drift) and `csv_log` (wide CSV schema with streaming
+  `CsvRecorder` plus `read_records_csv`), covered by 20 unit tests (34 total in core).
+- `cad-mouse-studio` adds a background serial worker (real `serialport` ports plus a
+  scripted `SIMULATED` port), a background bounded-queue CSV recorder, and the
+  **Serial & Graphs** tab with five `egui_plot` plots, window statistics tables,
+  calibration summary, raw log, CSV record/stop/load/replay and the disabled-debug
+  hint. Workspace tests: 34 core + 5 studio, all passing; clippy clean.
+- Verified in `--simulate`: live plots and statistics update from synthetic
+  firmware-format lines, calibration summary appears, CSV record produced 190 valid
+  rows, and Load & Replay replayed the recorded file with working progress/pause.
+- Not yet verified against real firmware serial output: all `DEBUG_*` switches in
+  `firmware/include/config.h` are `0` in the current build, so the board emits no
+  debug lines and parser fixtures are derived from the firmware log strings rather
+  than captured serial logs. No firmware files or calibration data were modified.
+- Ring buffers bound per-series points, raw log lines and queue capacities; a
+  multi-minute live recording session remains to be measured once debug output is
+  available on hardware.
+
+**Runtime debug stream (host-controlled, added later):**
+
+- Development firmware (`DEBUG_STREAM_ENABLE 1`, compile-time `DEBUG_*` still `0`)
+  parses newline-terminated `DBG ON` / `DBG OFF` / `DBG PING` commands on `Serial`
+  non-blocking, throttles output to one sample per 50 ms in RUNNING (raw sensors +
+  TLx493D-A1B6 temperatures + estimated state, ~340 bytes/tick), uses a 1 KiB
+  non-blocking TX ring with `availableForWrite()` so it never stalls HID/calibration,
+  and auto-disables after 3 s without host keepalive. Button press/release lines are
+  forwarded while streaming.
+- `HallSensorController::readTemperatures(float[3])` reads the integrated A1B6
+  temperature channel via `getTemperature()`; `Helpers::format_debug_sample` formats a
+  whole tick into one buffer.
+- Host adds `LogEvent::Temperatures([f32; 3])` and `LogEvent::DebugStream(bool)`
+  (parsed, CSV round-tripped, 35 core tests), a temperature plot + statistics, a
+  **Start/Stop debug stream** button (auto-starts on connect, `DBG ON` every 500 ms as
+  keepalive and boot-retry, `DBG OFF` on Stop/Disconnect), and simulated temperature
+  lines. Both firmware environments (RP2040/RP2350) build; workspace tests 35 + 5 and
+  clippy pass.
+- Pending on hardware: flash the development build (needs explicit user consent) and
+  verify real A1B6 temperature readings, 20 Hz throughput, ack/timeout behavior and
+  that HID/calibration remain unaffected.
+
+### Milestone 3 — 3D pose view and session analysis
+
+- Draw a lightweight 3D indicator from the six estimated/ HID pose components:
+  translation along X/Y/Z and rotation around RX/RY/RZ.
+- Show trails or time plots for selected axes.
+- Compare two replay sessions side by side (e.g. before/after calibration or tuning).
+- Export a summary report (min/max/noise/RMS) from a recorded session.
+
+**Acceptance:** visualization updates smoothly at HID rate, does not alter input data,
+and works during replay without a device connected.
+
+### Milestone 4 — Versioned device protocol (requires careful firmware work)
+
+Only start after Milestones 1–3 are useful and a fresh backup of the stable firmware
+exists. Design the protocol first, then implement it on a separate development build;
+never flash automatically.
+
+Protocol requirements:
+
+- Human-readable or length-prefixed messages with a protocol version and checksum.
+- Separate read-only queries from mutating commands.
+- Explicit acknowledgment/error response for every command.
+- No accidental calibration reset on connect or app startup.
+
+Planned capabilities:
+
+- Read firmware version, sensor health, calibration loaded/missing status and last
+  calibration statistics.
+- Start fresh calibration only on explicit user request, with progress and result.
+- Backup the current calibration to a host file; restore only after validation and
+  confirmation.
+- Optionally read/write a small validated configuration block (phase 5).
+
+**Acceptance:** two-way protocol test with mock transport; on hardware, every mutating
+command is confirmed, backup is verified, and failure leaves existing calibration
+intact.
+
+### Milestone 5 — Configuration and profiles (after Milestone 4)
+
+- Edit safe tuning values from the host with documented ranges and a factory-reset
+  button: deadzone thresholds, normalization limits, isolation power, sleep timeout,
+  axis inversion/mapping where supported.
+- Store configuration in firmware storage with magic, version and checksum; validate
+  on load and fall back to factory defaults on error.
+- Application profiles can initially live on the host (mapping/remapping) to avoid
+  firmware risk; firmware-side profiles come later if needed.
+- Note: `AXIS_LIMIT` is encoded in the HID report descriptor and should not be made
+  runtime-editable without re-enumeration design.
+
+**Acceptance:** invalid/corrupt config is rejected safely; reset restores known-good
+behavior; stable firmware remains flashable at any time.
+
+### Milestone 6 — Optional firmware update helper
+
+- Detect the RP2040 bootloader drive, let the user choose a `.uf2`, show its hash and
+  require confirmation before copying.
+- Keep a backup copy of the previous firmware and never auto-flash on startup or
+  device connect.
+
+**Acceptance:** update flow is user-initiated, copy errors are reported, and normal
+HID operation is unaffected when unused.
+
+## Immediate next step
+
+Manually check a physical unplug/replug cycle on the HID monitor. With user consent,
+flash the development firmware build (runtime `DBG ON/OFF` stream, compile-time
+`DEBUG_*` still `0`) and verify real serial diagnostics, sensor temperatures and the
+Start/Stop debug stream button on the physical mouse. Otherwise continue with
+Milestone 3.

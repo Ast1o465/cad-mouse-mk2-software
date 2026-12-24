@@ -1,0 +1,13 @@
+[package]
+name = "cad-mouse-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+csv = "1.4.0"
+serde = { version = "1.0.230", features = ["derive"] }
+thiserror = "2.0.24"
