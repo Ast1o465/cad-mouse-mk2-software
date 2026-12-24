@@ -1,5 +1,10 @@
 # CAD Mouse MK2 — Custom Firmware & CAD Mouse Studio
 
+> [!IMPORTANT]
+> # **THIS PROJECT USES `TLI493D-A1B6` SENSORS — NOT `TLI493D-A2B6`!**
+> **Make sure your PCB / build uses Infineon `TLI493D-A1B6` 3D magnetic sensors (NOT `TLI493D-A2B6`).**  
+> Firmware builds and sensor temperature/magnetic reading configuration in this repository target **`TLI493D-A1B6`**.
+
 Fork of [`sb-ocr/cad-mouse-mk2`](https://github.com/sb-ocr/cad-mouse-mk2) combining an adapted EKF firmware (based on [`maximweb/cad-mouse-mk2`](https://github.com/maximweb/cad-mouse-mk2)) with **CAD Mouse Studio** — a native Rust (`eframe`/`egui`) companion app for HID/Serial device detection, live 6DoF diagnostics, statistics, and CSV recording/replay.
 
 > **Attribution & Fork Notice**
@@ -17,7 +22,7 @@ Fork of [`sb-ocr/cad-mouse-mk2`](https://github.com/sb-ocr/cad-mouse-mk2) combin
 | `bom/` | Upstream | Original Bill of Materials from `sb-ocr/cad-mouse-mk2` |
 | `enclosure/` | Upstream | Original Fusion 360, STEP, and STL files (spring & shell) |
 | `pcbs/` | Upstream | Original PCB sources, BOM, Gerber, and PnP files |
-| `firmware/` | **Modified** | EKF dual-core RP2040/RP2350 firmware with opt-in `DBG ON/OFF/PING` runtime stream |
+| `firmware/` | **Modified** | EKF dual-core RP2040/RP2350 firmware (**`TLI493D-A1B6`**) with opt-in `DBG ON/OFF/PING` runtime stream |
 | `software/` | **New (Rust)** | **CAD Mouse Studio** workspace (`cad-mouse-core` + `cad-mouse-studio`) |
 | `NOTICE.md` | **New** | Attribution, upstream credits, and list of modified files |
 | `LICENSE` | Upstream | **CC BY-NC-SA 4.0** license (preserved intact) |
@@ -38,7 +43,7 @@ Written as a two-crate Rust workspace:
 
 ### 2. Serial & Graphs Diagnostics
 - **USB Serial Stream (`115200` baud):** Lists ports with USB descriptions/VID:PID, buffers incoming lines cleanly across USB packet boundaries.
-- **Live Plots:** Raw sensor readings, integrated TLx493D-A1B6 temperatures (°C), estimated position, orientation, velocity, and angular velocity.
+- **Live Plots:** Raw sensor readings, integrated **`TLI493D-A1B6`** temperatures (°C), estimated position, orientation, velocity, and angular velocity.
 - **Window Statistics:** Computes mean, standard deviation, peak-to-peak range, and drift over selectable **5 s / 10 s / 30 s** windows.
 - **CSV Recording & Replay:** Logs every line to `recordings/` (`time_s,kind,v0..v11,raw_line`) and replays recorded CSV files with pause/resume.
 
@@ -54,7 +59,9 @@ cargo run -p cad-mouse-studio -- --simulate-serial   # simulate serial only (rea
 
 ## Firmware & Runtime Debug Protocol (`firmware/`)
 
-The firmware reads the three magnetic sensors (TLx493D-A1B6), estimates full 6DoF pose using a dipole physics model and Extended Kalman Filter (EKF) across both MCU cores, supports persistent calibration, and runs on both **RP2040** and **RP2350**.
+> **SENSOR REQUIREMENT:** **Uses `TLI493D-A1B6` — NOT `TLI493D-A2B6`.**
+
+The firmware reads the three **`TLI493D-A1B6`** magnetic sensors, estimates full 6DoF pose using a dipole physics model and Extended Kalman Filter (EKF) across both MCU cores, supports persistent calibration, and runs on both **RP2040** and **RP2350**.
 
 See [`firmware/README.md`](firmware/README.md) for implementation details, tuning guidance, and LED status codes.
 
@@ -80,6 +87,13 @@ While enabled and in `RUNNING` state, every ~50 ms the firmware outputs:
 ---
 
 ## Getting Started
+
+### Prebuilt Downloads (Releases)
+Automated GitHub Actions releases include:
+- `cad-mouse-studio-windows-x86_64.exe` — Windows app
+- `cad-mouse-studio-linux-x86_64` — Linux app (`chmod +x` before running)
+- `cad-mouse-mk2-rp2040-tli493d-a1b6.uf2` — RP2040 firmware (**`TLI493D-A1B6`**)
+- `cad-mouse-mk2-rp2350-tli493d-a1b6.uf2` — RP2350 firmware (**`TLI493D-A1B6`**)
 
 ### Build Firmware (PlatformIO)
 ```bash
