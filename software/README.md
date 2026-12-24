@@ -177,7 +177,7 @@ with `LED ERR invalid_<command>` (`invalid_set`, `invalid_pix`, `invalid_all`,
 | `LED FACTORY` | `LED OK FACTORY` + snapshot / `LED ERR factory_failed` | Erase `/led_config.bin` and apply factory defaults. |
 | `LED TEST <id>` | `LED OK TEST <id>` / `LED ERR test_failed` | Play the action on the mouse. `WAKE`/`SLEEP` run real transitions; other actions run as one-shot previews. Disabled or `Off` actions fail with `test_failed`. |
 | `LED PREVIEW <mode> <submode> <cw> <color> <step1> <step2> <repeats> <bri>` | `LED OK PREVIEW` / `LED ERR preview_failed` | Play an arbitrary enabled animation on the mouse. `mode` 7 (`Off`) fails with `preview_failed`. |
-| `LED WATCH ON` / `LED WATCH OFF` | `LED OK WATCH ON` / `LED OK WATCH OFF` | Enable/disable live pixel telemetry. The first `LED LIVE` frame is emitted immediately, then every 50 ms while the debug stream is active. |
+| `LED WATCH ON` / `LED WATCH OFF` | `LED OK WATCH ON` / `LED OK WATCH OFF` | Enable/disable live pixel telemetry. The first `LED LIVE` frame is emitted immediately, then every 50 ms while the debug stream is active. While the mouse is asleep the main loop polls at 10 Hz, so frames arrive at ~10 Hz and report all-zero pixels (the ring is powered off) until motion wakes it. |
 | *(unsolicited)* `LED LIVE <RRGGBB> ×8` | — | Actual per-LED RGB bytes currently driven, at 20 Hz. |
 
 `LED SET` field order (19 fields after `SET`):
