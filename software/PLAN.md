@@ -342,20 +342,120 @@ behavior; stable firmware remains flashable at any time.
 **Acceptance:** update flow is user-initiated, copy errors are reported, and normal
 HID operation is unaffected when unused.
 
-## Immediate next step
+## Forward development roadmap
 
-Milestone 3 (3D pose view & session analysis) is implemented in
-`cad-mouse-core::session` and the **Pose & Sessions** tab and is covered by unit
-tests. Milestone 4's `CADM v1` protocol design and host-side frame/command model are
-also in place (`software/PROTOCOL.md`, `cad-mouse-core::proto`).
+Baseline (2026-12-24): the host side of Milestones 3 and 4 is implemented and
+green (91 workspace tests); the workspace version is still `0.2.0`. The order
+below reflects dependencies and the user gates: opening the GUI, editing/building
+a separate development firmware, and touching real hardware.
 
-Next steps:
+### Phase 0 — Close Milestone 3 and release v0.3.0 (needs user permission to open the GUI)
 
-1. When the user is not using the PC, do a short interactive acceptance check of the
-   **Pose & Sessions** tab (live HID 3D + trail, Session A/B replay, selected-axis
-   plots, report export) and confirm a physical HID unplug/replug cycle. After that,
-   bump to `v0.3.0` and publish the release.
-2. With the user's consent, add the `CADM v1` handler to the development firmware on
-   a separate build (read-only queries first, then the staged restore manager), test
-   it with a mock transport, and only then integrate it into the host serial worker
-   and confirmation-gated UI. No automatic flashing or automatic mutating commands.
+1. Brief interactive acceptance of **Pose & Sessions**: `--simulate` live 3D pose
+   and trail, Session A/B CSV load and replay, selected-axis plots, comparison
+   table, Markdown export. The GUI is never launched without the user's go-ahead.
+2. Physical HID unplug/replug cycle to confirm the worker resets state and
+   recovers after reconnect.
+3. Then bump the workspace to `0.3.0`, update docs/version references, run
+   `cargo test --workspace`, `cargo clippy --workspace --all-targets -- -D warnings`,
+   `cargo fmt --all -- --check`, commit, push annotated tag `v0.3.0`, and verify
+   the release workflow produces the four usual assets.
+
+**Exit criteria:** acceptance results recorded in this file; `v0.3.0` published.
+
+### Phase 1 — `CADM v1` firmware handler (separate development build; explicit consent; never auto-flash)
+
+Keep the handler out of the stable build: compile it only behind a development
+flag (e.g. `CADM_PROTOCOL_ENABLE`, off for stable builds) and leave
+`firmware/Stable_Firmware_RP2040/` untouched. All existing `DEBUG_*` flags stay
+`0`; replies go through the non-blocking TX ring with reply priority.
+
+1. **Frames and dispatch** — add a small firmware module that validates
+   `CADM v1 <seq> <body> *<CRC16>` (CRC-16/CCITT-FALSE), rejects overlong lines
+   with an `ERR` reply where a sequence is recoverable, and dispatches `CADM `
+   lines from the existing command listener without disturbing `DBG`/`LED`.
+2. **Read-only commands** — `PING`, `INFO`, `STATUS`, `CAL STATUS`,
+   `CAL READ <offset> <length>` from real state (firmware version, sensor health,
+   calibration loaded/size/CRC/statistics, SRAM-safe chunks).
+3. **Staging manager** — `/calibration.stage` with `CAL STAGE BEGIN/WRITE/COMMIT/
+   ABORT`, sequential offsets, running CRC-32, 30 s idle timeout, boot-time
+   cleanup, validation before replacement, and rollback-safe swap of
+   `/calibration.bin`. A failed/tampered/expired stage must leave the existing
+   calibration bytes intact.
+4. **Fresh calibration trigger** — `CAL START` only sets a deferred flag handled
+   by the main loop (same path as the dual long button press), only in
+   `RUNNING`/`RUNNING_WITHOUT_CALIBRATION` with no active calibration or stage.
+5. **Firmware verification without hardware** — build both `RP2040` and `RP2350`
+   PlatformIO environments with the development flag (and confirm the stable
+   configuration still builds with the handler compiled out); cover frame
+   parsing, error codes and staging transitions with host-side/mock tests.
+6. **Hardware check (separate consent)** — flash only after explicit approval:
+   send read-only queries and back up `/calibration.bin`, comparing the host
+   CRC-32 against the device; test a confirmed restore and an aborted restore,
+   verifying the original calibration stays in use.
+
+**Exit criteria:** both firmware environments build; mock tests cover every
+command and failure path; on-hardware backup matches and a failed restore leaves
+calibration unchanged.
+
+### Phase 2 — Host `CADM` integration and calibration workflows (simulated first, no GUI launch required for development)
+
+1. **Serial worker router** — route `CADM ` lines to `ProtocolClient` while
+   keeping debug-log lines and `LED` handling intact; one writer queue for all
+   host-to-device lines (debug keepalive, `LED ...`, `CADM ...`); surface typed
+   timeouts/errors to the UI without blocking; keep the client strictly
+   single-in-flight.
+2. **Simulated CADM device** — extend the `SIMULATED` serial port to answer
+   `CADM` commands (including a staged restore with failure cases) so the full
+   flow can be tested without hardware or a GUI.
+3. **Device & Calibration tab** — read-only device/calibration status panel;
+   backup downloads via `CAL READ` + `assemble_backup` and saves a file with its
+   CRC-32; restore validates file size/CRC-32 and `CAL STATUS`, shows a diff/
+   summary, and requires an explicit confirmation dialog (typed confirmation or
+   checkbox) before `begin_confirmed` is used; progress, cancel (`ABORT`) and
+   clear error reporting. Mutating commands are never sent automatically on
+   connect/startup.
+4. **Acceptance** — automated tests over mock transport; GUI verification with
+   the simulator when the user allows a GUI session; then a consented hardware
+   session (query status, verified backup, confirmed restore, abort/tamper
+   leaves calibration intact).
+5. **Release** — bump to `0.4.0`, update `PROTOCOL.md`/README/PLAN status, tag
+   `v0.4.0` and publish.
+
+### Phase 3 — Milestone 5: host profiles, then validated firmware config
+
+1. **Host-only profiles first** — axis mapping/remapping and per-application
+   profiles stored on the PC in `cad-mouse-core` + GUI; no firmware risk.
+2. **Firmware `CFG` block** (same framing, advertised via `INFO caps`) — range
+   checks, magic/version/CRC-32, load-time validation, fallback to factory
+   defaults on corruption, factory-reset action, staged write with rollback.
+   Mutating config commands need the same confirmation gate. `AXIS_LIMIT` stays
+   fixed in the HID report descriptor.
+3. **Acceptance:** invalid/corrupt config rejected safely, reset restores known
+   behavior, stable firmware remains flashable at any time. Release `0.5.0`.
+
+### Phase 4 — Milestone 6: optional firmware update helper
+
+Detect the RP2040/RP2350 bootloader drive, let the user choose a `.uf2`, show
+its hash, keep a backup copy of the previous firmware, require explicit
+confirmation before copying, and never auto-flash on startup/connect. Release
+`0.6.0`.
+
+### Phase 5 — Hardening and maintenance (ongoing)
+
+- Add a CI workflow running `cargo test --workspace`, clippy and fmt checks on
+  Windows/Linux in addition to the release workflow.
+- Longer soak runs of the serial debug stream, LED live feed and CADM exchanges
+  to confirm bounded memory and no timing stalls on the device.
+- Keep README, `software/PROTOCOL.md`, `software/README.md`, `NOTICE.md` and this
+  plan in sync with every feature commit.
+
+### Immediate work queue
+
+1. Start with Phase 1A/1B (with consent for the development firmware changes)
+   and/or Phase 2A/2B (host router + simulated CADM device), since neither needs
+   a GUI launch or flashing hardware.
+2. Do Phase 0 GUI acceptance and publish `v0.3.0` as soon as the user permits a
+   short GUI run.
+3. Proceed through Phase 2 hardware verification only with explicit consent, then
+   Phase 3 and Phase 4 in order.
