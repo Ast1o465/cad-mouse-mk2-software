@@ -14,10 +14,9 @@ use std::collections::VecDeque;
 use std::path::Path;
 use std::time::Instant;
 
-use cad_mouse_core::csv_log::read_records_csv;
 use cad_mouse_core::hid::AXIS_LIMIT;
 use cad_mouse_core::session::{
-    POSE_CHANNEL_NAMES, PoseSample, SessionReport, SessionSummary, extract_pose_samples,
+    POSE_CHANNEL_NAMES, PoseSample, PoseSession, SessionReport, SessionSummary,
     format_summary_report,
 };
 use eframe::egui::{self, Color32, Pos2, RichText, Sense, Stroke, StrokeKind};
@@ -115,25 +114,12 @@ struct LoadedSession {
 
 impl LoadedSession {
     fn load(path_text: &str) -> Result<Self, String> {
-        let records = read_records_csv(path_text)
-            .map_err(|error| format!("Could not read {path_text}: {error}"))?;
-        let samples = extract_pose_samples(&records);
-        if samples.is_empty() {
-            return Err(format!(
-                "{path_text} has no pose samples (Position/Orientation or Estimated State rows)."
-            ));
-        }
-        let summary = SessionSummary::from_pose_samples(&samples)
-            .ok_or_else(|| format!("{path_text} has no finite pose samples."))?;
-        let max_abs_translation = samples
-            .iter()
-            .flat_map(|sample| sample.position.iter())
-            .fold(0.0f32, |acc, value| acc.max(value.abs()));
+        let session = PoseSession::load_csv(path_text).map_err(|error| error.to_string())?;
         Ok(Self {
             source: path_text.to_owned(),
-            samples,
-            summary,
-            max_abs_translation,
+            samples: session.samples,
+            summary: session.summary,
+            max_abs_translation: session.max_abs_translation,
         })
     }
 

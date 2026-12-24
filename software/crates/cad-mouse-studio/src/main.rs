@@ -1,4 +1,5 @@
 mod app;
+mod cli;
 mod hid_worker;
 mod led_view;
 mod pose_view;
@@ -11,6 +12,16 @@ use eframe::egui;
 
 fn main() -> eframe::Result {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|arg| arg == "--help" || arg == "-h") {
+        println!("{}", cli::USAGE);
+        return Ok(());
+    }
+    if let Some(exit_code) = cli::run(&args) {
+        if exit_code != 0 {
+            std::process::exit(exit_code);
+        }
+        return Ok(());
+    }
     let simulate_all = args.iter().any(|arg| arg == "--simulate");
     let simulate_serial_only = args.iter().any(|arg| arg == "--simulate-serial");
     let options = StartupOptions {

@@ -14,7 +14,9 @@ use std::fs;
 use std::io;
 use std::path::Path;
 
-use crate::csv_log::LogRecord;
+use thiserror::Error;
+
+use crate::csv_log::{CsvLogError, LogRecord, read_records_csv};
 use crate::log::LogEvent;
 
 /// Maximum time gap between a `Position` and `Orientation` line that still
@@ -262,6 +264,68 @@ fn summarize_channel(channel: usize, samples: &[PoseSample]) -> ChannelSummary {
     }
 }
 
+/// Pose data loaded from one recorded session CSV.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PoseSession {
+    /// Time-ordered pose samples.
+    pub samples: Vec<PoseSample>,
+    /// Statistics over `samples`.
+    pub summary: SessionSummary,
+    /// Largest absolute translation value across all samples, in millimetres.
+    pub max_abs_translation: f32,
+}
+
+impl PoseSession {
+    /// Builds a pose session from parsed log records.
+    ///
+    /// Returns `None` when the records contain no pose samples.
+    pub fn from_records(records: &[LogRecord]) -> Option<Self> {
+        let samples = extract_pose_samples(records);
+        let summary = SessionSummary::from_pose_samples(&samples)?;
+        let max_abs_translation = samples
+            .iter()
+            .flat_map(|sample| sample.position.iter())
+            .fold(0.0f32, |acc, value| acc.max(value.abs()));
+        Some(Self {
+            samples,
+            summary,
+            max_abs_translation,
+        })
+    }
+
+    /// Reads a recorded CSV file and extracts its pose samples and summary.
+    pub fn load_csv(path: impl AsRef<Path>) -> Result<Self, SessionLoadError> {
+        let path = path.as_ref();
+        let records = read_records_csv(path).map_err(|source| SessionLoadError::Csv {
+            path: path.display().to_string(),
+            source,
+        })?;
+        Self::from_records(&records).ok_or_else(|| SessionLoadError::NoPoseSamples {
+            path: path.display().to_string(),
+        })
+    }
+}
+
+/// Errors returned when loading a recorded session CSV for pose analysis.
+#[derive(Debug, Error)]
+pub enum SessionLoadError {
+    /// The CSV file could not be read or does not follow the recording schema.
+    #[error("could not read {path}: {source}")]
+    Csv {
+        /// Path that failed to load.
+        path: String,
+        /// Underlying CSV schema or I/O error.
+        #[source]
+        source: CsvLogError,
+    },
+    /// The CSV file is valid but contains no pose samples.
+    #[error("{path} has no pose samples (Position/Orientation or Estimated State rows)")]
+    NoPoseSamples {
+        /// Path that contained no pose samples.
+        path: String,
+    },
+}
+
 /// One named session supplied to the report formatter.
 #[derive(Debug, Clone, Copy)]
 pub struct SessionReport<'a> {
@@ -502,6 +566,51 @@ mod tests {
         assert_eq!(summary.mean_rate_hz, 0.0);
         assert_eq!(summary.channels[0].noise, 0.0);
         assert_eq!(summary.channels[1].rms, 2.0);
+    }
+
+    #[test]
+    fn pose_session_loads_csv_and_reports_clear_errors() {
+        use crate::csv_log::write_records_csv;
+
+        let records = vec![
+            LogRecord::from_raw(
+                5.0,
+                "Estimated State: 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12",
+            ),
+            LogRecord::from_raw(5.5, "Position (x, y, z): 6.000, -9.000, 0.000"),
+            LogRecord::from_raw(5.5, "Orientation (rx, ry, rz): 0, 0, 0"),
+        ];
+        let expected = PoseSession::from_records(&records).expect("pose session");
+        assert_eq!(expected.samples.len(), 2);
+        assert_eq!(expected.summary.sample_count, 2);
+        assert_eq!(expected.max_abs_translation, 9.0);
+        assert!(PoseSession::from_records(&[]).is_none());
+        assert!(
+            PoseSession::from_records(&[LogRecord::from_raw(0.0, "Debug stream: ON")]).is_none()
+        );
+
+        let mut path = std::env::temp_dir();
+        path.push(format!(
+            "cad_mouse_pose_session_core_{}_{}.csv",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        ));
+        write_records_csv(&path, &records).expect("write session CSV");
+        let loaded = PoseSession::load_csv(&path).expect("load session CSV");
+        assert_eq!(loaded, expected);
+        std::fs::remove_file(&path).ok();
+
+        let non_pose = vec![LogRecord::from_raw(0.0, "Debug stream: ON")];
+        write_records_csv(&path, &non_pose).expect("write non-pose CSV");
+        let error = PoseSession::load_csv(&path).expect_err("no pose samples");
+        assert!(matches!(error, SessionLoadError::NoPoseSamples { .. }));
+        std::fs::remove_file(&path).ok();
+
+        let error = PoseSession::load_csv(&path).expect_err("missing file");
+        assert!(matches!(error, SessionLoadError::Csv { .. }));
     }
 
     #[test]
