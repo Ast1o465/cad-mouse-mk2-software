@@ -226,6 +226,22 @@ pub enum Command {
 }
 
 impl Command {
+    /// Canonical command name as it appears in frames and `OK` reply bodies.
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Ping => "PING",
+            Self::Info => "INFO",
+            Self::Status => "STATUS",
+            Self::CalStatus => "CAL STATUS",
+            Self::CalRead { .. } => "CAL READ",
+            Self::CalStart => "CAL START",
+            Self::CalStageBegin { .. } => "CAL STAGE BEGIN",
+            Self::CalStageWrite { .. } => "CAL STAGE WRITE",
+            Self::CalStageCommit => "CAL STAGE COMMIT",
+            Self::CalStageAbort => "CAL STAGE ABORT",
+        }
+    }
+
     /// True for commands that change device state or stored calibration.
     ///
     /// Every mutating command requires an explicit user confirmation in the

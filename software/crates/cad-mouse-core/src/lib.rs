@@ -9,5 +9,6 @@ pub mod hid;
 pub mod led;
 pub mod log;
 pub mod proto;
+pub mod proto_client;
 pub mod session;
 pub mod stats;
