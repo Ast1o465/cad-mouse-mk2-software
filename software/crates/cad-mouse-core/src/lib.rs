@@ -8,5 +8,6 @@ pub mod csv_log;
 pub mod hid;
 pub mod led;
 pub mod log;
+pub mod proto;
 pub mod session;
 pub mod stats;
