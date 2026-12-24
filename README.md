@@ -1,31 +1,127 @@
-# CAD Mouse MK2
+# CAD Mouse MK2 — Custom Firmware & CAD Mouse Studio
 
-Watch the build video ↓
+Fork of [`sb-ocr/cad-mouse-mk2`](https://github.com/sb-ocr/cad-mouse-mk2) combining an adapted EKF firmware (based on [`maximweb/cad-mouse-mk2`](https://github.com/maximweb/cad-mouse-mk2)) with **CAD Mouse Studio** — a native Rust (`eframe`/`egui`) companion app for HID/Serial device detection, live 6DoF diagnostics, statistics, and CSV recording/replay.
 
-[<img src="./images/CAD_Mouse_MK2_Thumbnail.jpg">](https://youtu.be/62xlzGs8LXA)
+> **Attribution & Fork Notice**
+> - **Original Hardware & Base Project:** Salim Benbouziyane — [`sb-ocr/cad-mouse-mk2`](https://github.com/sb-ocr/cad-mouse-mk2) (**CC BY-NC-SA 4.0**)
+> - **EKF Firmware Base:** [`maximweb/cad-mouse-mk2`](https://github.com/maximweb/cad-mouse-mk2) (including EKF/HID/LED PRs by `pfrazer` preserved in git history)
+> - **Firmware Adaptations & Companion App:** Modified `firmware/` for runtime telemetry integration and built `software/` (**CAD Mouse Studio**) in Rust.
+> - **Full list of modified files:** [`NOTICE.md`](NOTICE.md)
 
-This is the second iteration of my DIY CAD Mouse, rebuilt to behave like a real 6DoF controller. It uses a custom PCB with three magnetic sensors, a 3D printed spring, and a redesigned enclosure that is smaller and easier to build.
+---
 
-## Firmware
+## Repository Structure
 
-The firmware reads the three magnetic sensors, estimates the full
-6DoF pose with a dipole physics model and extended Kalman filter, and uses both MCU
-cores to separate sensor input from filtering. It supports persistent
-calibration data and runs on both RP2040 and RP2350 boards.
+| Path | Status | Description |
+| :--- | :--- | :--- |
+| `bom/` | Upstream | Original Bill of Materials from `sb-ocr/cad-mouse-mk2` |
+| `enclosure/` | Upstream | Original Fusion 360, STEP, and STL files (spring & shell) |
+| `pcbs/` | Upstream | Original PCB sources, BOM, Gerber, and PnP files |
+| `firmware/` | **Modified** | EKF dual-core RP2040/RP2350 firmware with opt-in `DBG ON/OFF/PING` runtime stream |
+| `software/` | **New (Rust)** | **CAD Mouse Studio** workspace (`cad-mouse-core` + `cad-mouse-studio`) |
+| `NOTICE.md` | **New** | Attribution, upstream credits, and list of modified files |
+| `LICENSE` | Upstream | **CC BY-NC-SA 4.0** license (preserved intact) |
 
-See the [firmware documentation](./firmware/README.md) for implementation
-details, tuning guidance, and LED status codes.
+---
 
-## Hardware
+## Features — CAD Mouse Studio (`software/`)
 
-  Build instructions → [Instructables](https://www.instructables.com/CAD-Mouse-MK2-a-6DoF-Space-Mouse-Using-Magnets)
+Written as a two-crate Rust workspace:
+- **`cad-mouse-core`** — hardware-independent HID/log parsers, CSV recording format, and statistics helpers (unit-testable without a mouse).
+- **`cad-mouse-studio`** — native desktop GUI built with `eframe`/`egui`.
 
-<sub>⚠️ There have been several comments raising concerns about the longevity of the PETG spring. If it does not last as expected, a revision of the knob design will be needed.</sub>
+### 1. HID Monitor (Read-Only)
+- **Automatic Device Detection:** Scans for Generic Desktop / Multi-axis Controller devices (`usage page 0x0001`, `usage 0x0008`) regardless of VID/PID, and verifies that the report descriptor defines report IDs `0x01` and `0x03`.
+- **Smart Auto-Connect:** Automatically connects when exactly one verified device is detected; otherwise lets you choose manually or refresh.
+- **Live Telemetry:** Displays all 6 axes (`X, Y, Z, RX, RY, RZ`, full bar = `±350`), button states, report rates, counters, and raw report bytes in a background thread.
+- **Resilient Handling:** Treats idle silence as normal (reports sent on change) and survives unplug/replug without crashing.
 
-[![CC BY-NC-SA 4.0][cc-by-nc-sa-shield]][cc-by-nc-sa]
+### 2. Serial & Graphs Diagnostics
+- **USB Serial Stream (`115200` baud):** Lists ports with USB descriptions/VID:PID, buffers incoming lines cleanly across USB packet boundaries.
+- **Live Plots:** Raw sensor readings, integrated TLx493D-A1B6 temperatures (°C), estimated position, orientation, velocity, and angular velocity.
+- **Window Statistics:** Computes mean, standard deviation, peak-to-peak range, and drift over selectable **5 s / 10 s / 30 s** windows.
+- **CSV Recording & Replay:** Logs every line to `recordings/` (`time_s,kind,v0..v11,raw_line`) and replays recorded CSV files with pause/resume.
 
-[![CC BY-NC-SA 4.0][cc-by-nc-sa-image]][cc-by-nc-sa]
+### 3. Hardware-Free Simulation
+You can test the full UI, graphs, statistics, and CSV replay without plugging in a mouse:
+```bash
+cd software
+cargo run -p cad-mouse-studio -- --simulate          # simulate both HID and serial
+cargo run -p cad-mouse-studio -- --simulate-serial   # simulate serial only (real HID)
+```
 
-[cc-by-nc-sa]: http://creativecommons.org/licenses/by-nc-sa/4.0/
-[cc-by-nc-sa-image]: https://licensebuttons.net/l/by-nc-sa/4.0/88x31.png
-[cc-by-nc-sa-shield]: https://img.shields.io/badge/License-CC%20BY--NC--SA%204.0-lightgrey.svg
+---
+
+## Firmware & Runtime Debug Protocol (`firmware/`)
+
+The firmware reads the three magnetic sensors (TLx493D-A1B6), estimates full 6DoF pose using a dipole physics model and Extended Kalman Filter (EKF) across both MCU cores, supports persistent calibration, and runs on both **RP2040** and **RP2350**.
+
+See [`firmware/README.md`](firmware/README.md) for implementation details, tuning guidance, and LED status codes.
+
+### Runtime Serial Protocol (`DEBUG_STREAM_ENABLE 1`)
+All compile-time `DEBUG_*` switches in `firmware/include/config.h` remain `0`. Instead, the firmware exposes an opt-in, non-blocking ASCII command listener on USB serial (`115200` baud, newline-terminated):
+
+| Command | Effect |
+| :--- | :--- |
+| `DBG ON` | Enables ~20 Hz streaming (also refreshes keepalive). Replies `Debug stream: ON`. |
+| `DBG OFF` | Stops streaming. Replies `Debug stream: OFF`. |
+| `DBG PING` | Refreshes the 3 s host keepalive without changing state. |
+
+While enabled and in `RUNNING` state, every ~50 ms the firmware outputs:
+- `Raw Sensor Data:`
+- `Sensor Temperatures (C):`
+- `Estimated State:` (position, orientation, velocity, angular velocity)
+
+**Safety defaults:**
+- The app sends `DBG ON` every 500 ms as a keepalive; if the host goes silent for **3 s**, streaming stops automatically (`Debug stream: OFF (host timeout)`).
+- Existing HID reports, button behavior, calibration logic, and saved calibration data remain unchanged.
+- Nothing is flashed automatically by CAD Mouse Studio.
+
+---
+
+## Getting Started
+
+### Build Firmware (PlatformIO)
+```bash
+pio run -e RP2040    # or: pio run -e RP2350
+```
+Flash the resulting `.uf2` manually only when ready to use the development build.
+
+### Build & Run CAD Mouse Studio
+**Requirements (Windows):**
+- Rust stable toolchain (`stable-x86_64-pc-windows-gnu`) via `rustup`
+- MSYS2 UCRT64 `gcc` on `PATH` (e.g. `C:\msys64\ucrt64\bin`)
+
+```bash
+cd software
+cargo build --workspace
+cargo run -p cad-mouse-studio
+```
+
+**Checks & Tests:**
+```bash
+cargo test --workspace
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets
+```
+
+For full software documentation and roadmap milestones, see [`software/README.md`](software/README.md) and [`software/PLAN.md`](software/PLAN.md).
+
+---
+
+## Original Hardware & Build Instructions
+
+- **Build video:** [CAD Mouse MK2 on YouTube](https://youtu.be/62xlzGs8LXA)
+- **Step-by-step guide:** [Instructables — CAD Mouse MK2](https://www.instructables.com/CAD-Mouse-MK2-a-6DoF-Space-Mouse-Using-Magnets)
+
+> ⚠️ *Upstream note:* Several community comments have raised concerns about the long-term durability of the PETG spring; a knob/spring revision may be needed if it wears over time.
+
+---
+
+## License
+
+This repository follows the original **Creative Commons Attribution-NonCommercial-ShareAlike 4.0 International (CC BY-NC-SA 4.0)** license — see [`LICENSE`](LICENSE).
+
+[![CC BY-NC-SA 4.0](https://i.creativecommons.org/l/by-nc-sa/4.0/88x31.png)](http://creativecommons.org/licenses/by-nc-sa/4.0/)
+
+All upstream credits and modification details are tracked in [`NOTICE.md`](NOTICE.md).
