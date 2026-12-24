@@ -358,23 +358,27 @@ HID operation is unaffected when unused.
 
 ## Forward development roadmap
 
-Baseline (2026-12-24): the host side of Milestones 3 and 4 is implemented and
-green (91 workspace tests); the workspace version is still `0.2.0`. The order
-below reflects dependencies and the user gates: opening the GUI, editing/building
-a separate development firmware, and touching real hardware.
+Baseline (2026-12-24, before the `v0.3.0` release): the host side of Milestones 3
+and 4 is implemented and green (91 workspace tests); the workspace version was
+`0.2.0`. The order below reflects dependencies and the user gates: opening the GUI,
+editing/building a separate development firmware, and touching real hardware.
 
-### Phase 0 — Close Milestone 3 and release v0.3.0 (GUI accepted 2026-12-24; physical HID reconnect pending)
+### Phase 0 — Close Milestone 3 and release v0.3.0 (accepted 2026-12-24)
 
 1. Brief interactive acceptance of **Pose & Sessions**: `--simulate` live 3D pose
    and trail, Session A/B CSV load and replay, selected-axis plots, comparison
    table, Markdown export. The GUI is never launched without the user's go-ahead.
    *(Done 2026-12-24; results recorded under Milestone 3 above.)*
 2. Physical HID unplug/replug cycle to confirm the worker resets state and
-   recovers after reconnect. *(Pending.)*
+   recovers after reconnect. *(Done 2026-12-24: user confirmed the unplug/replug
+   cycle works; the app reconnected to `CAD Mouse MK2 (2E8A:000A, interface 2)`
+   and Pose & Sessions showed a green live feed with `trail 1500 point(s)` and
+   stayed responsive.)*
 3. Then bump the workspace to `0.3.0`, update docs/version references, run
    `cargo test --workspace`, `cargo clippy --workspace --all-targets -- -D warnings`,
    `cargo fmt --all -- --check`, commit, push annotated tag `v0.3.0`, and verify
    the release workflow produces the four usual assets.
+   *(In progress: bumped to `0.3.0`, 91 tests passing, clippy/fmt clean.)*
 
 **Exit criteria:** acceptance results recorded in this file; `v0.3.0` published.
 
