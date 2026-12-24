@@ -378,7 +378,10 @@ editing/building a separate development firmware, and touching real hardware.
    `cargo test --workspace`, `cargo clippy --workspace --all-targets -- -D warnings`,
    `cargo fmt --all -- --check`, commit, push annotated tag `v0.3.0`, and verify
    the release workflow produces the four usual assets.
-   *(In progress: bumped to `0.3.0`, 91 tests passing, clippy/fmt clean.)*
+   *(Done 2026-12-24: commits `86b7ebc` and `382ea1f`, annotated tag `v0.3.0`,
+   release workflow run `51655969940` succeeded and published
+   <https://github.com/Ast1o465/cad-mouse-mk2-software/releases/tag/v0.3.0>
+   with Windows/Linux binaries and RP2040/RP2350 UF2 assets.)*
 
 **Exit criteria:** acceptance results recorded in this file; `v0.3.0` published.
 
