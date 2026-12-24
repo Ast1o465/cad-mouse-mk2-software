@@ -194,9 +194,14 @@ bool Calibration::compute_calibration(float magnetic_moments[3], float offsets[6
 {
     // Fail early if no/insufficient samples
     if (stats.count < 10) {
-        Serial.println("Insufficient samples for calibration");
+        Serial.print("Calibration failed: insufficient samples (");
+        Serial.print(stats.count);
+        Serial.println(")");
         return false;
     }
+
+    Serial.print("Calibration samples: ");
+    Serial.println(stats.count);
 
     // Calculate means of the collected samples
     float means[9];
@@ -206,11 +211,18 @@ bool Calibration::compute_calibration(float magnetic_moments[3], float offsets[6
     float stds[9];
     get_current_stds(stds);
     bool high_std_detected = false;
+    float max_std = 0.0f;
     for (int i = 0; i < 9; ++i) {
+        if (stds[i] > max_std) {
+            max_std = stds[i];
+        }
         if (stds[i] > CALIBRATION_DATA_STD_THRESHOLD) {
             high_std_detected = true;
         }
     }
+
+    Serial.print("Calibration max axis stddev (mT): ");
+    Serial.println(max_std, 4);
 
     if (high_std_detected) {
         Serial.println("High standard deviation detected in sensor readings, calibration aborted");
@@ -236,6 +248,17 @@ bool Calibration::compute_calibration(float magnetic_moments[3], float offsets[6
     DipoleModel calibrationModel;
     calibrationModel.set_magnetic_moments(old_magnetic_moments);
     // Note: Not setting offsets yet, assuming all-zero for first stage of calibration.
+
+    float initial_readings[9];
+    calibrationModel.get_expected_readings(0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, initial_readings);
+    float initial_squared_error = 0.0f;
+    for (int i = 0; i < 9; ++i) {
+        const float residual = means[i] - initial_readings[i];
+        initial_squared_error += residual * residual;
+    }
+    const float initial_rms_error = sqrtf(initial_squared_error / 9.0f);
+    Serial.print("Calibration initial model RMS error (mT): ");
+    Serial.println(initial_rms_error, 4);
 
 #if DEBUG_CALIBRATION_SERIAL
     CAL_LOG_PRINT("Old magnetic moments: ");
@@ -397,6 +420,19 @@ bool Calibration::compute_calibration(float magnetic_moments[3], float offsets[6
         Serial.println();
         return false;
     }
+
+    calibrationModel.set_magnetic_moments(fitted_magnetic_moments);
+    calibrationModel.set_offsets(fitted_offsets);
+    float final_readings[9];
+    calibrationModel.get_expected_readings(0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, final_readings);
+    float final_squared_error = 0.0f;
+    for (int i = 0; i < 9; ++i) {
+        const float residual = means[i] - final_readings[i];
+        final_squared_error += residual * residual;
+    }
+    const float final_rms_error = sqrtf(final_squared_error / 9.0f);
+    Serial.print("Calibration final model RMS error (mT): ");
+    Serial.println(final_rms_error, 4);
 
     /*
     Return the fitted parameters

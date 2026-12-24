@@ -2,13 +2,12 @@
 
 #include "hall_controller.h"
 
-HallSensorController::HallSensorController(TwoWire& wire, uint8_t sensor1PowerPin, uint8_t sensor2PowerPin, uint8_t sensor3PowerPin, bool fullRange)
-: m_wire(wire)
+HallSensorController::HallSensorController(TwoWire& wire, uint8_t sensor1PowerPin, uint8_t sensor2PowerPin, uint8_t sensor3PowerPin)
+: m_scaleFactor(1.0f / 0.098f)
+, m_wire(wire)
 , m_sensor1PowerPin(sensor1PowerPin)
 , m_sensor2PowerPin(sensor2PowerPin)
 , m_sensor3PowerPin(sensor3PowerPin)
-, m_sensitivity(fullRange ? TLx493D_FULL_RANGE_e : TLx493D_SHORT_RANGE_e)
-, m_scaleFactor(fullRange ? 7.7f : 15.4f)
 , m_sensor1(m_wire, TLx493D_IIC_ADDR_A0_e)
 , m_sensor2(m_wire, TLx493D_IIC_ADDR_A0_e)
 , m_sensor3(m_wire, TLx493D_IIC_ADDR_A0_e)
@@ -17,43 +16,38 @@ HallSensorController::HallSensorController(TwoWire& wire, uint8_t sensor1PowerPi
 
 void HallSensorController::begin()
 {
-    // Power pin configuration
+    // Keep the sensors powered off until they are initialized one at a time.
+    digitalWrite(m_sensor1PowerPin, LOW);
+    digitalWrite(m_sensor2PowerPin, LOW);
+    digitalWrite(m_sensor3PowerPin, LOW);
     pinMode(m_sensor1PowerPin, OUTPUT);
     pinMode(m_sensor2PowerPin, OUTPUT);
     pinMode(m_sensor3PowerPin, OUTPUT);
 
-    // All pins of initially set to LOW to power off the sensors
     powerOff(m_sensor1PowerPin);
     powerOff(m_sensor2PowerPin);
     powerOff(m_sensor3PowerPin);
-    delay(5); // Wait for the sensors to power down
+    delay(300); // Allow all sensors to fully power down before assigning addresses.
 
     // Initialize I2C communication
     m_wire.begin();
-    // m_wire.setClock(800000); // Datasheet recommends >= 800kHz for fast mode.
-    m_wire.setClock(1000000); // Set I2C clock to 1 MHz (max) for faster communication
+    m_wire.setClock(100000);
 
     // Power up and initialize sensors one by one to get unique I2C addresses
     powerOn(m_sensor1PowerPin);
+    delay(100);
     m_sensor1.init(true, false, false, true);
     m_sensor1.setIICAddress(TLx493D_IIC_ADDR_A2_e);
-    m_sensor1.setPowerMode(TLx493D_FAST_MODE_e);
-    m_sensor1.setSensitivity(m_sensitivity);
-    m_sensor1.setMeasurement(TLx493D_BxByBz_e); // Temperature is unused; measure magnetic axes only.
 
     powerOn(m_sensor2PowerPin);
+    delay(100);
     m_sensor2.init(true, false, false, true);
     m_sensor2.setIICAddress(TLx493D_IIC_ADDR_A1_e);
-    m_sensor2.setPowerMode(TLx493D_FAST_MODE_e);
-    m_sensor2.setSensitivity(m_sensitivity);
-    m_sensor2.setMeasurement(TLx493D_BxByBz_e);
 
     powerOn(m_sensor3PowerPin);
+    delay(100);
     m_sensor3.init(true, false, false, true);
     m_sensor3.setIICAddress(TLx493D_IIC_ADDR_A0_e);
-    m_sensor3.setPowerMode(TLx493D_FAST_MODE_e);
-    m_sensor3.setSensitivity(m_sensitivity);
-    m_sensor3.setMeasurement(TLx493D_BxByBz_e);
 
     delay(10); // Wait for all sensors to stabilize
 
@@ -108,15 +102,13 @@ uint8_t HallSensorController::readRaw(int16_t out[9])
     // but don't know why temperature is needed.
     // For now, just read magnetic field values.
 
-    // Original read functions are slow as they read all registers.
-    // Hence, implement a faster read function that reads only the necessary registers
-    // still checking parity.
+    // Use the A1B6 library getter so its register parsing and validity checks stay consistent.
 
     uint8_t status = HALL_STATUS_OK;
     int16_t x = INT16_MIN, y = INT16_MIN, z = INT16_MIN;
 
     // Attempt to read sensor 1, only write to out if successful
-    if (readSingleSensorRawFast(m_sensor1.getI2CAddress() >> 1, &x, &y, &z)) {
+    if (readSingleSensorRaw(m_sensor1, &x, &y, &z)) {
         out[0] = x;
         out[1] = y;
         out[2] = z;
@@ -131,7 +123,7 @@ uint8_t HallSensorController::readRaw(int16_t out[9])
     z = INT16_MIN;
 
     // Attempt to read sensor 2, only write to out if successful
-    if (readSingleSensorRawFast(m_sensor2.getI2CAddress() >> 1, &x, &y, &z)) {
+    if (readSingleSensorRaw(m_sensor2, &x, &y, &z)) {
         out[3] = x;
         out[4] = y;
         out[5] = z;
@@ -146,7 +138,7 @@ uint8_t HallSensorController::readRaw(int16_t out[9])
     z = INT16_MIN;
 
     // Attempt to read sensor 3, only write to out if successful
-    if (readSingleSensorRawFast(m_sensor3.getI2CAddress() >> 1, &x, &y, &z)) {
+    if (readSingleSensorRaw(m_sensor3, &x, &y, &z)) {
         out[6] = x;
         out[7] = y;
         out[8] = z;
@@ -182,54 +174,39 @@ uint8_t HallSensorController::read(float out[9])
     return status;
 }
 
-bool HallSensorController::readSingleSensorRawFast(uint8_t sensorAddress, int16_t* outX, int16_t* outY, int16_t* outZ)
+uint8_t HallSensorController::readTemperatures(float out[3])
 {
-    // 1-Byte read mode, request data directly from address without sending a register address first
+    const uint8_t status = readSingleSensorTemperature(m_sensor1, &out[0])
+        ? HALL_STATUS_OK
+        : HALL_STATUS_S1_FAIL;
+    const uint8_t status2 = readSingleSensorTemperature(m_sensor2, &out[1])
+        ? HALL_STATUS_OK
+        : HALL_STATUS_S2_FAIL;
+    const uint8_t status3 = readSingleSensorTemperature(m_sensor3, &out[2])
+        ? HALL_STATUS_OK
+        : HALL_STATUS_S3_FAIL;
+    return status | status2 | status3;
+}
 
-    // Request first 7 bytes (data and diagnostics)
-    if (m_wire.requestFrom(sensorAddress, static_cast<size_t>(7)) != 7)
+bool HallSensorController::readSingleSensorRaw(TLx493D_A1B6& sensor, int16_t* outX, int16_t* outY, int16_t* outZ)
+{
+    return sensor.getRawMagneticField(outX, outY, outZ);
+}
+
+bool HallSensorController::readSingleSensorTemperature(TLx493D_A1B6& sensor, float* outTemperature)
+{
+    double temperature = 0.0;
+    if (!sensor.getTemperature(&temperature)) {
+        *outTemperature = NAN;
         return false;
-
-    // Safeguarded by setting to zero, despite not ever writing back
-    // to outX, outY, outZ if read or parity fails
-    uint8_t b[7] = {0};
-
-    // Read bytes
-    for (int i = 0; i < 7; ++i) {
-        b[i] = m_wire.read();
     }
-
-    // 1. XOR sum only the data registers (0x00 through 0x05)
-    uint8_t parityCheck = 0;
-    for (int i = 0; i < 6; ++i) {
-        parityCheck ^= b[i];
-    }
-
-    // 2. Clear out the fuse/config flags from register 0x06,
-    // leaving ONLY Bit 7 (Bus Parity) to add to the sum
-    parityCheck ^= (b[6] & 0x80);
-
-    // 3. Rapid bit-shift reduction to get the final 1-bit parity status
-    parityCheck ^= parityCheck >> 4;
-    parityCheck ^= parityCheck >> 2;
-    parityCheck ^= parityCheck >> 1;
-
-    // 4. Per your datasheet, the total parity must be ODD (lowest bit must be 1)
-    if ((parityCheck & 0x01) == 0) {
-        return false; // I2C transmission error detected! Drop the packet.
-    }
-
-    // 5. Parse the valid 12-bit signed data
-    *outX = static_cast<int16_t>((b[0] << 8) | (b[4] & 0xF0)) >> 4;
-    *outY = static_cast<int16_t>((b[1] << 8) | ((b[4] & 0x0F) << 4)) >> 4;
-    *outZ = static_cast<int16_t>((b[2] << 8) | ((b[5] & 0x0F) << 4)) >> 4;
-
+    *outTemperature = static_cast<float>(temperature);
     return true;
 }
 
 void HallSensorController::printControlRegisters(uint8_t sensorID)
 {
-    ifx::tlx493d::TLx493D_A2B6* sensor = nullptr;
+    ifx::tlx493d::TLx493D_A1B6* sensor = nullptr;
     if (sensorID == 1) {
         sensor = &m_sensor1;
     }
@@ -247,9 +224,9 @@ void HallSensorController::printControlRegisters(uint8_t sensorID)
         const uint8_t* map = sensor->getRegisterMap();
         const auto size = sensor->getRegisterMapSize();
 
-        // Print 10h, 11h and 13h registers in binary format
+        // Print A1B6 MOD1 (map index 0x0B) and MOD2 (map index 0x0D) registers in binary format
         for (size_t i = 0; i < size; ++i) {
-            if (i == 0x10 || i == 0x11 || i == 0x13) {
+            if (i == 0x0B || i == 0x0D) {
                 Serial.print("Register 0x");
                 Serial.print(i, HEX);
                 Serial.print(": ");

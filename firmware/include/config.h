@@ -184,3 +184,12 @@
 #define DEBUG_CALIBRATION_SERIAL 0
 #define DEBUG_DIPOLE_MODEL_SERIAL 0
 #define DEBUG_KALMAN_FILTER_SERIAL 0
+
+// Runtime serial debug stream (started/stopped from CAD Mouse Studio over USB serial).
+// Commands are newline-terminated ASCII lines: "DBG ON", "DBG OFF" and "DBG PING".
+// The host app sends periodic PING keepalives while streaming; the stream turns
+// itself off if the host stops responding so the main loop never floods or stalls.
+#define DEBUG_STREAM_ENABLE 1
+#define DEBUG_STREAM_INTERVAL_MS 50       // 20 Hz sample output (raw sensors + temperatures + estimated state)
+#define DEBUG_STREAM_HOST_TIMEOUT_MS 3000 // Stop streaming if no DBG ON/PING arrives for this long
+#define LED_LIVE_INTERVAL_MS 50           // 20 Hz live LED pixel telemetry while LED WATCH is enabled

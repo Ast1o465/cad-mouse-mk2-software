@@ -96,8 +96,7 @@ void StateMachine::set_last_filtered_data_received_time_ms(uint32_t time_ms)
 void StateMachine::enter_BOOT()
 {
     change_state(State::BOOT);
-    m_led_controller.set_solid(LED_BOOT_COLOR); // Solid YELLOW LED
-    m_led_controller.on();
+    m_led_controller.enter_action_state(LEDController::Action::BOOT);
 }
 
 void StateMachine::enter_CHECK_SENSORS()
@@ -108,7 +107,7 @@ void StateMachine::enter_CHECK_SENSORS()
 void StateMachine::enter_SENSOR_ERROR()
 {
     if (change_state(State::SENSOR_ERROR)) {
-        m_led_controller.set_spinner(LED_ERROR_COLOR, 100, true, LEDController::SubMode::SPINNER_FULL); // Red spinner to indicate sensor error
+        m_led_controller.enter_action_state(LEDController::Action::SENSOR_ERROR);
     }
 }
 
@@ -120,7 +119,7 @@ void StateMachine::enter_SENSOR_RECONNECT()
 void StateMachine::enter_CALIBRATION_FROM_FILE()
 {
     if (change_state(State::CALIBRATION_FROM_FILE)) {
-        m_led_controller.set_spinner(LED_CALIBRATION_COLOR, 100, true, LEDController::SubMode::SPINNER_FULL); // Blue spinner to indicate calibration
+        m_led_controller.enter_action_state(LEDController::Action::CALIBRATION);
     }
 }
 
@@ -133,7 +132,7 @@ void StateMachine::enter_CALIBRATE_COLLECT()
 
         // Only set the spinner if we are not already coming from CALIBRATION_FROM_FILE
         if (old_state != State::CALIBRATION_FROM_FILE) {
-            m_led_controller.set_spinner(LED_CALIBRATION_COLOR, 100, true, LEDController::SubMode::SPINNER_FULL); // Blue spinner to indicate calibration
+            m_led_controller.enter_action_state(LEDController::Action::CALIBRATION);
         }
     }
 }
@@ -148,11 +147,10 @@ void StateMachine::enter_RUNNING()
     const State old_state = m_state;
     if (change_state(State::RUNNING)) {
         if (old_state == State::SLEEP) {
-            m_led_controller.fade_on(LED_RUNNING_COLOR, LED_FADE_ON_DURATION_MS);
+            m_led_controller.fade_on(m_led_controller.get_config().color, m_led_controller.get_config().fade_on_ms);
         }
         else {
-            m_led_controller.set_solid(LED_RUNNING_COLOR); // Solid LEDs
-            m_led_controller.on();
+            m_led_controller.apply_running_mode();
         }
 
         m_last_filtered_data_received_time_ms = millis(); // Reset the timeout timer for filtered data reception
@@ -162,8 +160,7 @@ void StateMachine::enter_RUNNING()
 void StateMachine::enter_RUNNING_WITHOUT_CALIBRATION()
 {
     if (change_state(State::RUNNING_WITHOUT_CALIBRATION)) {
-        m_led_controller.set_solid(LED_RUNNING_WITHOUT_CALIBRATION_COLOR); // Solid ORANGE LED
-        m_led_controller.on();
+        m_led_controller.enter_action_state(LEDController::Action::RUNNING_UNCAL);
 
         m_last_filtered_data_received_time_ms = millis(); // Reset the timeout timer for filtered data reception
     }
@@ -174,7 +171,7 @@ void StateMachine::enter_SLEEP()
     const State old_state = m_state;
     if (change_state(State::SLEEP)) {
         if (old_state == State::RUNNING) {
-            m_led_controller.fade_off(LED_FADE_OFF_DURATION_MS);
+            m_led_controller.fade_off(m_led_controller.get_config().fade_off_ms);
         }
         else {
             m_led_controller.off(); // Turn off LED
@@ -199,7 +196,7 @@ void StateMachine::handle_BOOT(uint32_t now)
 void StateMachine::handle_CHECK_SENSORS(bool sensor_status)
 {
     if (sensor_status) {
-        m_led_controller.queue_blinking_animation(LED_SUCCESS_COLOR, 200, 200, 1); // single blink GREEN -> successful sensor check
+        m_led_controller.trigger_action(LEDController::Action::SENSOR_OK);
         enter_CALIBRATION_FROM_FILE();
     }
     else {
@@ -217,12 +214,12 @@ void StateMachine::handle_CALIBRATION_FROM_FILE()
         m_dipole_model.set_offsets(loaded_data.offsets);
         m_calibration_load_state = Calibration::LoadState::FROM_FILE;
 
-        m_led_controller.queue_blinking_animation(LED_CALIBRATION_SUCCESS_COLOR, 200, 200, 1); // blink CYAN one time to indicate successful calibration load
+        m_led_controller.trigger_action(LEDController::Action::CAL_LOADED);
         enter_RUNNING();
     }
     else {
         // Failed to load calibration data from file, proceed to fresh calibration
-        m_led_controller.queue_blinking_animation(LED_CALIBRATION_FAILURE_COLOR, 200, 200, 2); // blink MAGENTA two times to indicate failed calibration load
+        m_led_controller.trigger_action(LEDController::Action::CAL_LOAD_FAIL);
 
         enter_CALIBRATE_COLLECT();
     }
@@ -241,7 +238,7 @@ bool StateMachine::handle_CALIBRATE_COLLECT_partial(uint32_t now)
 
     // Check for timeout, no new samples during 10 * CALIBRATION_SAMPLE_DELAY_MS
     if (now - m_last_state_change_time_ms > CALIBRATION_SAMPLE_TIMEOUT_MS) {
-        m_led_controller.queue_blinking_animation(LED_CALIBRATION_FAILURE_COLOR, 200, 200, 3); // blink MAGENTA three times to indicate calibration collection timeout
+        m_led_controller.trigger_action(LEDController::Action::CAL_FAIL);
         enter_SENSOR_RECONNECT();
         return true; // Indicate that we have transitioned to the next state
     }
@@ -269,14 +266,14 @@ void StateMachine::handle_CALIBRATE_COMPUTE()
         m_dipole_model.get_offsets(new_data.offsets);
 
         if (Calibration::save_calibration_data(new_data)) {
-            m_led_controller.queue_blinking_animation(LED_SUCCESS_COLOR, 200, 200, 2); // blink GREEN two times to indicate successful calibration & save
+            m_led_controller.trigger_action(LEDController::Action::CAL_SAVE_OK);
             STATE_LOG_PRINTLN("Calibration data saved successfully.");
             m_calibration_load_state = Calibration::LoadState::CALIBRATION_SUCCESSFUL_SAVED;
             enter_RUNNING();
         }
         else {
             // Failed to save calibration data to file, but calibration was successful
-            m_led_controller.queue_blinking_animation(LED_CALIBRATION_FAILURE_COLOR, 200, 200, 4); // blink MAGENTA four times to indicate calibration success but save failure
+            m_led_controller.trigger_action(LEDController::Action::CAL_FAIL);
             STATE_LOG_PRINTLN("Calibration successful, but failed to save calibration data to file.");
             m_calibration_load_state = Calibration::LoadState::CALIBRATION_SUCCESSFUL_SAVED_FAILED;
             enter_RUNNING();
@@ -288,12 +285,12 @@ void StateMachine::handle_CALIBRATE_COMPUTE()
         if (get_calibration_load_state() == Calibration::LoadState::NO_FILE_USING_DEFAULTS) {
             // Never had any calibration data, so we are running without calibration
             m_calibration_load_state = Calibration::LoadState::CALIBRATION_FAILED;
-            m_led_controller.queue_blinking_animation(LED_CALIBRATION_FAILURE_COLOR, 200, 200, 6); // blink MAGENTA six times to indicate no calibration is available
+            m_led_controller.trigger_action(LEDController::Action::CAL_FAIL);
             enter_RUNNING_WITHOUT_CALIBRATION();
         }
         else {
             // An old calibration from file or a previous successful calibration remains active.
-            m_led_controller.queue_blinking_animation(LED_CALIBRATION_FAILURE_COLOR, 200, 200, 5); // blink MAGENTA five times to indicate fresh calibration failure
+            m_led_controller.trigger_action(LEDController::Action::CAL_FAIL);
             enter_RUNNING();
         }
     }

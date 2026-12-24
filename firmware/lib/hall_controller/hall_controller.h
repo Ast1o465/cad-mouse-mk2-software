@@ -16,7 +16,7 @@ enum HallSensorStatus : uint8_t {
 
 class HallSensorController {
 public:
-    HallSensorController(TwoWire& wire, uint8_t sensor1PowerPin, uint8_t sensor2PowerPin, uint8_t sensor3PowerPin, bool fullRange = true);
+    HallSensorController(TwoWire& wire, uint8_t sensor1PowerPin, uint8_t sensor2PowerPin, uint8_t sensor3PowerPin);
 
     void begin();
 
@@ -30,6 +30,11 @@ public:
     /// @return HallSensorStatus bitmask, HALL_STATUS_OK if all sensors were read successfully.
     uint8_t read(float out[9]);
 
+    /// @brief Reads the integrated temperature of all three sensors in degrees Celsius.
+    /// @param out 3-element array filled as [s1, s2, s3]; entries for a failed sensor are set to NAN.
+    /// @return HallSensorStatus bitmask, HALL_STATUS_OK if all temperatures were read successfully.
+    uint8_t readTemperatures(float out[3]);
+
     void printControlRegisters();
     void printControlRegisters(uint8_t sensorID);
 
@@ -42,11 +47,12 @@ private:
     static void powerOn(uint8_t pin);
     bool setPowerMode(TLx493D_PowerModeType_t mode);
 
-    bool readSingleSensorRawFast(uint8_t sensorAddress, int16_t* outX, int16_t* outY, int16_t* outZ);
+    bool readSingleSensorRaw(TLx493D_A1B6& sensor, int16_t* outX, int16_t* outY, int16_t* outZ);
+    bool readSingleSensorTemperature(TLx493D_A1B6& sensor, float* outTemperature);
 
     bool m_in_low_power_mode;
 
-    TLx493D_SensitivityType_t m_sensitivity;
+    // TLI493D-A1B6 has a fixed sensitivity of 0.098 mT/LSB (GEN_1_MAG_FIELD_MULT).
     float m_scaleFactor;
 
     TwoWire& m_wire;
@@ -55,7 +61,7 @@ private:
     uint8_t m_sensor2PowerPin;
     uint8_t m_sensor3PowerPin;
 
-    ifx::tlx493d::TLx493D_A2B6 m_sensor1;
-    ifx::tlx493d::TLx493D_A2B6 m_sensor2;
-    ifx::tlx493d::TLx493D_A2B6 m_sensor3;
+    ifx::tlx493d::TLx493D_A1B6 m_sensor1;
+    ifx::tlx493d::TLx493D_A1B6 m_sensor2;
+    ifx::tlx493d::TLx493D_A1B6 m_sensor3;
 };
