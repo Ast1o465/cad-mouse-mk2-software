@@ -74,7 +74,23 @@ Calibration is done in firmware by
 
 Initial start triggers calibration and attempts to store it to LittleFS. Consecutive calibrations can be manually triggered by long press of both buttons simultaneously.
 
-### LED Color Codes
+### LED Color Codes & Runtime LED Controller
+
+The 8-LED NeoPixel ring is driven by `LEDController`
+(`firmware/lib/led_controller/`). The factory defaults below come from
+`firmware/include/config.h` and are active whenever no `/led_config.bin` is saved
+in LittleFS. Every lighting parameter is also runtime-configurable over USB serial
+(`LED ...` commands, protocol version 1) and through CAD Mouse Studio's **LED
+Lighting** tab: global base mode/colors/brightness/timing, wake/sleep fade
+durations, per-LED (`D1–D8`) colors and brightness, input glow (color, range,
+sensitivity, Z/RZ axes) and an individual animation for each of the 14 mouse
+actions (`Boot`, `Sensor error`, `Calibrating`, `Running uncalibrated`, five
+calibration events, left/right/dual button press, `Wake`, `Sleep`). `LED WATCH ON`
+streams the actual driven pixel bytes (`LED LIVE <RRGGBB> ×8`) at 20 Hz for the
+desktop app's live ring preview. Changes apply to RAM immediately but are only
+persisted to `/led_config.bin` (magic + version + CRC32) after an explicit
+`LED SAVE`; `LED FACTORY` erases the file and restores the defaults below. Full
+protocol reference: `software/README.md` → *LED serial protocol (v1)*.
 
 All firmware LED colors use `0xRRGGBB` values from `firmware/include/config.h`.
 Permanent effects describe the current state and remain active until another
@@ -117,6 +133,11 @@ the filesystem is currently used exclusively for calibration persistence.
 `LED_CALIBRATION_SUCCESS_COLOR` and `LED_INPUT_GLOW_COLOR` also share
 `0x00FFFF`, but one is a queued event and the other is a permanent dynamic
 effect.
+
+In the runtime LED controller these defaults are represented in
+`LEDController::default_config()` as the action table (`0` Boot … `13` Sleep) and
+per-LED defaults; the tables above remain the factory behavior when no saved
+`/led_config.bin` exists.
 
 ### Quick Tuning Guide
 

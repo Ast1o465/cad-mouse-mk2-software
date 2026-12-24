@@ -36,6 +36,7 @@ Primary use cases:
 cad-mouse-core
   hid protocol types and report parsing
   serial debug-log line parser
+  LED protocol parser/formatter, config model, exact ring preview renderer
   calibration/status data models
   CSV schema and replay data structures
   statistics helpers (mean, stddev, drift, RMS)
@@ -45,8 +46,9 @@ cad-mouse-studio
   HID worker (hidapi) and serial worker (serialport)
   ring buffers and plotting (egui_plot)
   CSV recorder/player
+  LED Lighting Studio (per-LED / per-action editor, live ring feed, profiles)
   3D pose view (glam math, egui painter)
-  later: versioned command protocol and config editor
+  later: calibration workflows
 ```
 
 ### Known firmware facts relevant to the host app
@@ -166,7 +168,53 @@ cad-mouse-studio
   verify real A1B6 temperature readings, 20 Hz throughput, ack/timeout behavior and
   that HID/calibration remain unaffected.
 
-### Milestone 3 — 3D pose view and session analysis
+### Milestone 3 — LED Lighting Studio (implemented)
+
+Runtime-configurable backlight control for the 8-LED NeoPixel ring with exact
+per-LED and per-action editing and a live hardware-mirroring preview.
+
+- Firmware `LEDController` rewritten around a runtime `Config` (global base mode,
+  colors, brightness, timing, wake/sleep fades, input glow, per-LED colors and
+  14 per-action animations) with factory defaults from `config.h` and optional
+  persistence in LittleFS (`/led_config.bin`, magic + version + CRC32).
+- Serial protocol v1 (`LED INFO/GET/SET/PIX/ALL/ACT/SAVE/LOAD/RESET/FACTORY/TEST/PREVIEW/WATCH`)
+  with strict single-space tokenization, exact field counts, `0/1` booleans,
+  1–6 hex-digit colors, bounded ranges and explicit `LED OK ...` / `LED ERR ...`
+  replies; `LED WATCH ON` streams `LED LIVE <8 hex RGB>` at ~20 Hz (50 ms) while the
+  debug stream is active, using the actual driven pixel bytes (strip brightness
+  pinned at 255 and folded into `apply_brightness()`).
+- Firmware animation engine matches the desktop renderer: one-shot frame counts
+  and durations for Solid/Per-LED Custom/Off (`2 × step1`), Blinking
+  (`repeats × (step1 + step2)` starting on), Pulse (`repeats ×` 20 ms-grid duration,
+  minimum 40 ms), Spinner (`repeats × 8 × step1`, `None` → Single dot for the base
+  mode / Full ring for actions) and Rainbow/Wave (`repeats × 32 × step1`); per-action
+  `brightness == 0` inherits global brightness; `Wake`/`Sleep` use their `step1_ms`
+  as fade duration and fall back to `fade_on_ms`/`fade_off_ms`.
+- `cad-mouse-core::led` mirrors the enums, config model, JSON profiles, protocol
+  parser/formatter, strict command validation, `LedMessage::Live` and the exact
+  `sample_ring_colors()` / `preview_duration_ms()` renderer used by the simulator.
+- `cad-mouse-studio` adds the **LED Lighting** tab: clickable Live Ring Preview
+  (D1–D8), Base & Mode, Per-LED, Input Glow (6-DoF manual sliders or live HID),
+  Action Animations, quick presets, JSON import/export, live apply, Read/Apply/Save/
+  Reload/Reset/Factory commands and sync/dirty coordination (paused flush during
+  snapshot, dirty edits protected from incoming snapshots, `LED WATCH ON`
+  re-registered on every debug-stream OFF→ON transition, 500 ms live-feed timeout
+  with offline simulator fallback).
+- `serial_worker` simulates the full LED firmware in `--simulate` (strict replies,
+  preview/fade/power model, 20 Hz `LED LIVE` feed).
+
+**Acceptance:**
+- Firmware builds for RP2040 and RP2350; `cargo test --workspace`,
+  `cargo clippy --workspace --all-targets -- -D warnings` and `cargo fmt --check`
+  pass (44 core + 10 studio tests).
+- `--simulate` verified: LED tab connects to the simulated firmware, syncs the
+  snapshot, shows the live ring feed, per-LED and action editors render and presets
+  apply live.
+- On real hardware (pending explicit reflash consent): ring preview matches the
+  physical mouse in real time and SET/PIX/ALL/ACT edits, TEST/PREVIEW actions and
+  Save/Reload behave identically to the simulator.
+
+### Milestone 3 (original plan) — 3D pose view and session analysis
 
 - Draw a lightweight 3D indicator from the six estimated/ HID pose components:
   translation along X/Y/Z and rotation around RX/RY/RZ.
@@ -230,8 +278,10 @@ HID operation is unaffected when unused.
 
 ## Immediate next step
 
-Manually check a physical unplug/replug cycle on the HID monitor. With user consent,
-flash the development firmware build (runtime `DBG ON/OFF` stream, compile-time
-`DEBUG_*` still `0`) and verify real serial diagnostics, sensor temperatures and the
-Start/Stop debug stream button on the physical mouse. Otherwise continue with
-Milestone 3.
+With explicit user consent, flash the rebuilt development firmware
+(`.pio/build/RP2040/firmware.uf2`, LED Lighting Studio protocol + runtime debug
+stream, compile-time `DEBUG_*` still `0`) and verify on the physical mouse: live
+`LED LIVE` ring feed matches the real LEDs in real time, SET/PIX/ALL/ACT edits and
+action tests behave like the simulator, and Save/Reload/Factory Reset work on
+`/led_config.bin`. Also check a physical HID unplug/replug cycle. Otherwise continue
+with the 3D pose view milestone.

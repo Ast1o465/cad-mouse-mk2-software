@@ -3,9 +3,10 @@
 Rust workspace for **CAD Mouse Studio**, a companion diagnostics and configuration
 application for the CAD Mouse MK2.
 
-> **Status:** Milestones 1 (read-only HID monitor) and 2 (serial diagnostics, live
-> graphs, window statistics, CSV recording/replay) are implemented. Later milestones
-> are planned in [`PLAN.md`](./PLAN.md).
+> **Status:** Milestones 1 (read-only HID monitor), 2 (serial diagnostics, live
+> graphs, window statistics, CSV recording/replay) and the **LED Lighting Studio**
+> (per-LED and per-action backlight control with live ring preview) are implemented.
+> Later milestones are planned in [`PLAN.md`](./PLAN.md).
 
 ## Workspace layout
 
@@ -29,6 +30,22 @@ CSV formats and statistical helpers can be unit-tested without a connected mouse
 - A C compiler/linker on `PATH` for the GNU toolchain: MSYS2 UCRT64 `gcc` is used on
   this machine (`C:\msys64\ucrt64\bin`).
 - The mouse running the current firmware for any hardware-related milestone.
+
+### Linux build
+
+`eframe` is compiled with both the `x11` and `wayland` window backends. On
+Ubuntu/Debian install the build dependencies first:
+
+```bash
+sudo apt-get install -y \
+  pkg-config libudev-dev libusb-1.0-0-dev \
+  libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libx11-dev \
+  libxcb-randr0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+  libgl1-mesa-dev libegl1-mesa-dev libgtk-3-dev
+```
+
+The GitHub Actions release workflow installs the same packages and produces a
+standalone `cad-mouse-studio-linux-x86_64` binary.
 
 Check the installation from a new terminal:
 
@@ -88,6 +105,107 @@ The **Serial & Graphs** tab:
   board still runs an older firmware without the `DBG ON/OFF` runtime stream; all
   compile-time `DEBUG_*` switches in `firmware/include/config.h` remain `0`).
 
+The **LED Lighting** tab (**LED Lighting Studio**):
+
+- **Live Ring Preview (D1–D8):** a clickable ring showing the 8 NeoPixel LEDs
+  (`D1` at 11 o'clock, indices advancing counter-clockwise). When the serial
+  connection is active the app sends `LED WATCH ON` and the firmware streams its
+  actual output pixels ~20 Hz (`LED LIVE <RRGGBB> ×8`); the ring renders those
+  hardware bytes directly, so animations, previews, input glow and fades appear
+  exactly as on the mouse. If no live frame arrives for 500 ms (disconnected,
+  debug stream off, older firmware) the ring falls back to the local simulator,
+  which uses the same rendering math as the firmware and still animates while
+  offline. Clicking any `D1`–`D8` marker selects that LED for editing.
+- **Base & Mode:** master enable, base mode (Solid, Blinking, Pulse, Spinner,
+  Rainbow, Wave, Per-LED Custom, Off), spinner submode (None / Single dot / Comet
+  tail / Full ring), direction, primary/secondary colors (`#RRGGBB` or RGB
+  sliders), global brightness, step timing, wake/sleep fade durations, plus
+  *Preview mode on ring* / *Test on Mouse* buttons.
+- **Per-LED (D1–D8):** custom per-LED base layer (`Use per-LED custom colors &
+  brightnesses`), editable table and editor for enabled, color and individual
+  brightness of each LED, and ring tools (*Copy Dn → All*, *Rainbow spread*,
+  *Gradient D1↔D8*, *Rotate CW/CCW*, *Mirror L/R*, *All On/Off*).
+- **Input Glow:** enable, color, minimum/maximum brightness, sensitivity % and
+  Z / RZ axes. The **Input glow test simulator** drives the preview either from
+  a live HID mouse or from manual `X, Y, Z, RX, RY, RZ` sliders (all six axes).
+- **Action Animations:** editor for all 14 actions grouped as State / Event /
+  Button / Power. Every action has its own enabled toggle, mode, spinner submode,
+  direction, color, `step1`/`step2` timing, repeats, explicit brightness override
+  (0 = inherit global) and *Preview in Ring* / *Test on Mouse* / *Copy to All
+  Buttons* buttons. `Wake` and `Sleep` also honor their `step1_ms` as fade
+  duration and are triggered live on the mouse via `LED TEST`.
+- **Profiles and device commands:** `Live apply` (debounced ≈60 ms while
+  connected), *Read from Mouse*, *Apply Now*, *Save to Flash* (persists to
+  `/led_config.bin`), *Reload Flash*, *Reset Defaults*, confirmed *Factory
+  Reset...*, plus JSON *Export* / *Import* (`led_profiles/custom.json` by
+  default). Quick presets: Classic White, CAD Cyan, Cyberpunk Ring, Rainbow Flow,
+  Aurora Wave, Warm Desk, Radar Spinner, Stealth Off.
+- **Sync safety:** while a snapshot exchange is in flight (`LED INFO` + `LED GET`,
+  `LED LOAD`, `LED RESET`, `LED FACTORY`), live-apply flushes are paused and the
+  snapshot ends at `LED END` or after a 3 s timeout. Local edits that have not yet
+  been sent are kept dirty and are never overwritten by an incoming snapshot;
+  offline edits stay pending until reconnect. Routine `LED OK SET/PIX/ALL/ACT/WATCH`
+  acknowledgements do not spam the status line.
+- Opening the tab or connecting sends `LED INFO`, `LED GET` and `LED WATCH ON`.
+  `LED WATCH ON` is re-sent whenever the debug stream transitions from off to on,
+  because the firmware disables the watch when `DBG OFF`/keepalive timeout occurs.
+
+## LED serial protocol (v1)
+
+All LED commands share the USB serial port (`115200` baud, newline-terminated)
+with the debug stream. The listener is always available while
+`DEBUG_STREAM_ENABLE` is `1`, even if streaming itself is off; `LED LIVE` frames
+are only emitted while the debug stream is active. Tokenization is strict:
+single spaces only (no leading, double or trailing spaces), exact field counts,
+booleans are `0` or `1`, integers are plain decimal digits (`u32`), and colors are
+1–6 uppercase/lowercase hex digits without `#` or `0x`. Invalid lines are answered
+with `LED ERR invalid_<command>` (`invalid_set`, `invalid_pix`, `invalid_all`,
+`invalid_act`, `invalid_test`, `invalid_preview`, `invalid_watch`) or
+`LED ERR unknown_cmd`.
+
+| Command | Reply | Description |
+| --- | --- | --- |
+| `LED INFO` | `LED INFO v=1 leds=8 actions=14 saved=0\|1` | Protocol version, LED/action counts and whether a saved config exists in flash. |
+| `LED GET` | snapshot | Emits `LED CFG ...`, 8 × `LED PIX ...`, 14 × `LED ACT ...`, then `LED END`. |
+| `LED SET ...` | `LED OK SET` | Full global configuration (19 fields, see below). Applies live; RAM only. |
+| `LED PIX <idx> <en> <color> <bri>` | `LED OK PIX <idx>` | One LED: index 0..7 (D1..D8), enable 0/1, color hex, individual brightness 0..255. |
+| `LED ALL <en> <color> <bri>` | `LED OK ALL` | Same values for all 8 LEDs. |
+| `LED ACT <id> <en> <mode> <submode> <cw> <color> <step1> <step2> <repeats> <bri>` | `LED OK ACT <id>` | One action animation (id 0..13, repeats 1..20, brightness 0 = inherit global). |
+| `LED SAVE` | `LED OK SAVE` / `LED ERR save_failed` | Persist current config to LittleFS `/led_config.bin` (magic + version + CRC32). |
+| `LED LOAD` | `LED OK LOAD` + snapshot / `LED ERR load_failed` | Load `/led_config.bin`, apply it live and emit the snapshot. |
+| `LED RESET` | `LED OK RESET` + snapshot | Apply factory defaults from `config.h` in RAM (flash file untouched). |
+| `LED FACTORY` | `LED OK FACTORY` + snapshot / `LED ERR factory_failed` | Erase `/led_config.bin` and apply factory defaults. |
+| `LED TEST <id>` | `LED OK TEST <id>` / `LED ERR test_failed` | Play the action on the mouse. `WAKE`/`SLEEP` run real transitions; other actions run as one-shot previews. Disabled or `Off` actions fail with `test_failed`. |
+| `LED PREVIEW <mode> <submode> <cw> <color> <step1> <step2> <repeats> <bri>` | `LED OK PREVIEW` / `LED ERR preview_failed` | Play an arbitrary enabled animation on the mouse. `mode` 7 (`Off`) fails with `preview_failed`. |
+| `LED WATCH ON` / `LED WATCH OFF` | `LED OK WATCH ON` / `LED OK WATCH OFF` | Enable/disable live pixel telemetry. The first `LED LIVE` frame is emitted immediately, then every 50 ms while the debug stream is active. |
+| *(unsolicited)* `LED LIVE <RRGGBB> ×8` | — | Actual per-LED RGB bytes currently driven, at 20 Hz. |
+
+`LED SET` field order (19 fields after `SET`):
+`en mode submode cw color color2 bri step1 step2 glow_en glow_color glow_min glow_max glow_sens glow_z glow_rz fade_on fade_off custom_en`
+
+- `en`, `cw`, `glow_en`, `glow_z`, `glow_rz`, `custom_en`: `0`/`1`
+- `mode`: `0` Solid, `1` Blinking, `2` Pulse, `3` Spinner, `4` Rainbow, `5` Wave, `6` Per-LED Custom, `7` Off
+- `submode`: `0` None, `1` Single dot, `2` Comet tail, `3` Full ring (spinner `None` resolves to Single dot for the base mode and to Full ring for actions/previews)
+- `color`, `color2`, `glow_color`: hex `000000`–`FFFFFF`
+- `bri`, `glow_min`, `glow_max`: 0..255; `step1`, `step2`: 0..5000 (firmware clamps to 10..5000); `glow_sens`: 10..300 %; `fade_on`, `fade_off`: 0..10000 ms
+
+Action ids: `0` Boot, `1` Sensor error, `2` Calibrating, `3` Running uncalibrated,
+`4` Sensors OK, `5` Calibration loaded, `6` Calibration load failed, `7` Calibration
+saved, `8` Calibration failed, `9` Left button press, `10` Right button press,
+`11` Dual button combo, `12` Wake from sleep, `13` Enter sleep.
+
+Animation timing matches the firmware exactly: Solid/Per-LED Custom/Off one-shots
+last `2 × step1`; Blinking `repeats × (step1 + step2)` starting on; Pulse
+`repeats × max(40, floor(step1 / 20) × 20)` ms in 20 ms frames; Spinner
+`repeats × 8 × step1`; Rainbow and Wave `repeats × 32 × step1`. `Wake` fades the
+ring in to its configured color/brightness over the `Wake` action's `step1_ms`
+(fallback `fade_on_ms`) and `Sleep` fades the current output to black over the
+`Sleep` action's `step1_ms` (fallback `fade_off_ms`); if `Wake`/`Sleep` is
+disabled, wake applies the running mode immediately and sleep switches off
+immediately. Without a saved `/led_config.bin`, the defaults from
+`firmware/include/config.h` are used, preserving the original LED behavior
+(D1–D8 orientation, colors, input glow in Solid/Custom modes).
+
 To try the UI without hardware, run the scripted simulation (clearly marked in the
 window, no HID or serial device is opened):
 
@@ -99,7 +217,12 @@ cargo run -p cad-mouse-studio -- --simulate
 serial debug stream and opens the Serial & Graphs tab while still using real HID.
 The serial simulation emits firmware-format lines (raw sensors, sensor temperatures,
 estimated pose lines and calibration summary) after the debug stream is started, so
-graphs, statistics and CSV recording/replay can be verified without hardware.
+graphs, statistics and CSV recording/replay can be verified without hardware. It
+also includes a simulated LED firmware (`[SIMULATED LED FIRMWARE]`): the full
+`LED ...` command set is parsed with the same strict rules and replies as the
+firmware, and `LED WATCH ON` starts a simulated 20 Hz `LED LIVE` pixel feed (with
+previews, wake/sleep fades and power state), so the live ring, per-LED edits and
+action previews can be exercised offline.
 
 ## Firmware runtime debug stream
 
@@ -112,15 +235,18 @@ the USB serial port for newline-terminated ASCII commands:
 | `DBG ON` | Enable streaming (also refreshes the host keepalive). Acknowledged once with `Debug stream: ON`. |
 | `DBG OFF` | Disable streaming. Acknowledged with `Debug stream: OFF`. |
 | `DBG PING` | Refresh the host keepalive without changing state. |
+| `LED ...` | LED Lighting protocol (always available while `DEBUG_STREAM_ENABLE` is on, see [LED serial protocol (v1)](#led-serial-protocol-v1)). |
 
 While enabled and in RUNNING, every 50 ms the firmware prints a `Raw Sensor Data:`
 line, a `Sensor Temperatures (C):` line (degrees Celsius from each TLx493D-A1B6's
 integrated temperature channel) and an `Estimated State:` block. If no `DBG ON`/`DBG
 PING` arrives for 3 s, the firmware stops streaming by itself and prints
 `Debug stream: OFF (host timeout)`. Button press/release lines are forwarded as log
-lines too. To use this on the mouse, build with PlatformIO
-(`pio run -e RP2040` or `-e RP2350`) and flash the resulting `.uf2` only with explicit
-consent; `firmware/Stable_Firmware_RP2040/` is untouched.
+lines too. `DBG OFF` and the host timeout also disable the `LED WATCH` feed;
+`LED WATCH ON` emits `LED LIVE` frames only while the debug stream is active. To use
+this on the mouse, build with PlatformIO (`pio run -e RP2040` or `-e RP2350`) and
+flash the resulting `.uf2` only with explicit consent;
+`firmware/Stable_Firmware_RP2040/` is untouched.
 
 Other useful commands:
 
@@ -139,5 +265,9 @@ cargo clippy --workspace --all-targets
   is a development build and must be flashed only with explicit user consent.
 - Existing HID reports, button behavior, calibration logic and saved calibration data
   remain unchanged.
+- LED lighting changes apply to RAM immediately (like all live config edits), but they
+  are only written to flash with an explicit `LED SAVE` / *Save to Flash*; erasing the
+  saved LED config requires the confirmed *Factory Reset...* action. Without a saved
+  `/led_config.bin` the firmware behaves exactly like the defaults in `config.h`.
 - Any future calibration, configuration or firmware-update feature must be explicit,
   versioned and confirmed by the user before it changes data on the board.
