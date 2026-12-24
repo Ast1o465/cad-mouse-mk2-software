@@ -9,6 +9,7 @@ use eframe::egui::{self, Color32, RichText, Sense, Stroke, StrokeKind};
 
 use crate::hid_worker::{HidDeviceSummary, HidEvent, HidWorker};
 use crate::led_view::LedPanel;
+use crate::pose_view::{LiveHidPose, PosePanel};
 use crate::serial_view::SerialPanel;
 
 /// Command-line selected simulation modes.
@@ -23,6 +24,7 @@ enum Tab {
     Hid,
     Serial,
     Led,
+    Pose,
 }
 
 const MAX_RAW_REPORTS: usize = 200;
@@ -44,6 +46,7 @@ pub struct CadMouseStudioApp {
     worker: HidWorker,
     serial: SerialPanel,
     led: LedPanel,
+    pose: PosePanel,
     simulated: bool,
     selected_tab: Tab,
     started: Instant,
@@ -74,11 +77,13 @@ impl CadMouseStudioApp {
         worker.refresh();
         let serial = SerialPanel::new(ctx, options.simulate_serial);
         let led = LedPanel::new();
+        let pose = PosePanel::new();
 
         Self {
             worker,
             serial,
             led,
+            pose,
             simulated: options.simulate_hid,
             selected_tab: if options.simulate_serial {
                 Tab::Serial
@@ -210,6 +215,8 @@ impl CadMouseStudioApp {
                 match &parsed {
                     Ok(ParsedReport::Axes(axes)) => {
                         self.axes = *axes;
+                        self.pose
+                            .push_live_sample(LiveHidPose::from_axes(axes.values()));
                         self.axes_times.push_back(at);
                         prune_times(&mut self.axes_times, at);
                     }
@@ -510,6 +517,11 @@ impl eframe::App for CadMouseStudioApp {
         prune_times(&mut self.button_times, now);
         self.serial.tick(now);
         self.led.tick(now, &mut self.serial);
+        let live_pose = self
+            .connected
+            .as_ref()
+            .map(|_| LiveHidPose::from_axes(self.axes.values()));
+        self.pose.tick(now, live_pose);
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -532,6 +544,7 @@ impl eframe::App for CadMouseStudioApp {
                 ui.selectable_value(&mut self.selected_tab, Tab::Hid, "HID Monitor");
                 ui.selectable_value(&mut self.selected_tab, Tab::Serial, "Serial & Graphs");
                 ui.selectable_value(&mut self.selected_tab, Tab::Led, "LED Lighting");
+                ui.selectable_value(&mut self.selected_tab, Tab::Pose, "Pose & Sessions");
             });
             ui.separator();
 
@@ -539,6 +552,7 @@ impl eframe::App for CadMouseStudioApp {
                 Tab::Hid => self.render_hid_page(ui, now),
                 Tab::Serial => self.serial.ui(ui, now),
                 Tab::Led => self.led.ui(ui, now, &mut self.serial, live_hid),
+                Tab::Pose => self.pose.ui(ui),
             }
         });
 
@@ -563,7 +577,15 @@ impl eframe::App for CadMouseStudioApp {
         } else {
             100
         };
-        let repaint_ms = hid_repaint_ms.min(serial_repaint_ms).min(led_repaint_ms);
+        let pose_repaint_ms = if self.selected_tab == Tab::Pose {
+            if self.pose.wants_repaint() { 16 } else { 100 }
+        } else {
+            200
+        };
+        let repaint_ms = hid_repaint_ms
+            .min(serial_repaint_ms)
+            .min(led_repaint_ms)
+            .min(pose_repaint_ms);
         ui.ctx()
             .request_repaint_after(Duration::from_millis(repaint_ms));
     }

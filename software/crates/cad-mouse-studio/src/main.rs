@@ -1,6 +1,7 @@
 mod app;
 mod hid_worker;
 mod led_view;
+mod pose_view;
 mod recorder;
 mod serial_view;
 mod serial_worker;
