@@ -319,9 +319,50 @@ and confirmed `CAL START`. Workspace total: 110 tests (72 core + 38 studio);
 studio tests include an end-to-end simulated-serial state-machine flow for
 backup, tampered-file refusal, cancel during `WRITE`, confirmed multi-chunk
 restore and `CAL START`. No CADM firmware handler exists yet, no CADM firmware
-was built or flashed, and the stable firmware is untouched; interactive GUI and
-hardware acceptance sessions still require explicit user consent. Firmware work
-also needs explicit consent for a separate development build.
+was built or flashed, and the stable firmware is untouched. Interactive GUI
+acceptance on the simulator was completed on 2026-12-25 (see below); a hardware
+acceptance session still requires explicit user consent. Firmware work also
+needs explicit consent for a separate development build.
+
+**Interactive GUI acceptance (2026-12-25, `--simulate-serial`, `v0.4.0` build):**
+- App launched with `cargo run -p cad-mouse-studio -- --simulate-serial`;
+  auto-connect showed the simulated port, firmware `0.4.0-dev`, board `rp2040`,
+  capabilities `debug_stream, led, cal_status, cal_read, cal_start, cal_stage`,
+  `RUNNING` state, calibration load `file`, sensor health `ok`, streams
+  `debug_stream=1, led_watch=1` and calibration `present · 36 byte(s) · CRC32
+  C427E8D7` after the automatic read-only `INFO` → `STATUS` → `CAL STATUS` refresh.
+- Backup: read the 36-byte calibration, verified CRC-32 `C427E8D7`, saved
+  `calibration_*.bin` plus the strict `CRC32 C427E8D7` `.crc32` sidecar (files
+  checked on disk). A second backup to the same path was refused: *Backup target
+  already exists ... existing backups are not overwritten.*
+- Tampered file: a backup with one flipped byte and the original sidecar was
+  rejected before any device command (*sidecar CRC-32 C427E8D7 does not match
+  image CRC-32 97B1113C ... no device commands were sent*).
+- Preview/diff: a valid 200-byte alternate backup previewed against fresh
+  `CAL STATUS` with `Size delta: +164 byte(s) (file - device)`, CRC mismatch,
+  and a byte diff (`36 of 36 compared byte(s) differ; first difference at offset
+  0`) using the cached current bytes; later, in a fresh session without cached
+  bytes, the preview correctly said the byte-level comparison is unavailable.
+- Confirmed restore: checkbox confirmation dialog (confirm disabled until
+  checked), post-confirm `CAL STATUS` identity re-check, `BEGIN → WRITE →
+  COMMIT`; device became `present · 200 byte(s) · CRC32 1551583B` with
+  `Host current-bytes cache 200 byte(s)`; a read-back backup verified the bytes.
+- Cancel/`ABORT`: a 4096-byte file reached `writing chunk 15/64 (CAL STAGE
+  WRITE)`; clicking *Cancel restore* produced *Restore cancelled; staging was
+  aborted; the previous calibration remains in use.* and the device stayed at
+  `36 byte(s) · CRC32 C427E8D7`.
+- Fresh calibration: `CAL START` via its confirmation dialog was accepted
+  (state `CALIBRATE_COLLECT`, "keep the mouse still" warning); a second `CAL
+  START` was rejected with `device error: busy` and *The device calibration was
+  not changed by the host.*
+- Issue found and fixed: after the follow-up status refresh that follows a
+  restore commit or an accepted `CAL START`, the status line stayed on
+  "Refreshing device status..." / "device status is being refreshed." even after
+  the refresh had completed. Fixed in `ab11a4e` (`finish_preserved_refresh_message`)
+  with regression assertions in the simulated flow; re-verified live on the
+  rebuilt app (`Restore committed: 200 byte(s), CRC32 1551583B. Device status
+  refreshed.` and `CAL START accepted: fresh calibration requested; device
+  status refreshed.`).
 
 Protocol requirements:
 
@@ -437,11 +478,13 @@ calibration unchanged.
 **Status notes (2026-12-25):** steps 1–3 are implemented and unit/simulator
 tested. Step 1+2 were committed as `0a0b060`; step 3 as `708e042`, with
 capability gating, strict sidecar parsing and end-to-end simulated-serial
-state-machine tests added in `0d87c64`. Workspace is green at 110 tests
-(72 core + 38 studio), `cargo clippy --workspace --all-targets -- -D warnings`
-and `cargo fmt --all -- --check`. Interactive GUI and hardware acceptance have
-not been run because both require explicit user consent; no `CADM` firmware
-handler exists yet.
+state-machine tests added in `0d87c64`. Interactive GUI acceptance on the
+simulator was completed on 2026-12-25 and a stale-refresh-status issue found
+there was fixed in `ab11a4e`. Workspace is green at 110 tests (72 core + 38
+studio), `cargo clippy --workspace --all-targets -- -D warnings` and `cargo fmt
+--all -- --check`. Hardware acceptance has not been run because it requires
+explicit user consent and the firmware handler; no `CADM` firmware handler
+exists yet.
 
 1. **Serial worker router** *(done)* — route `CADM ` lines to `ProtocolClient`
    while keeping debug-log lines and `LED` handling intact; one writer queue for
@@ -471,10 +514,14 @@ handler exists yet.
    end-to-end simulated-serial studio tests (auto refresh, backup, tampered-file
    refusal, preview/diff, cancel during `WRITE` with `ABORT` leaving calibration
    intact, confirmed multi-chunk restore verified by read-back, `CAL START`
-   accepted/busy, post-confirm identity mismatch). *Pending explicit consent:*
-   interactive GUI verification with `--simulate-serial`; then a consented
-   hardware session after the Phase 1 firmware handler exists (query status,
-   verified backup, confirmed restore, abort/tamper leaves calibration intact).
+   accepted/busy, post-confirm identity mismatch). *Interactive GUI part done:*
+   the `--simulate-serial` session on 2026-12-25 covered status, backup +
+   overwrite refusal, tampered-file refusal, preview/diff, confirmed restore
+   with read-back verification, cancel during `WRITE` with `ABORT`, and
+   `CAL START` accepted/busy; one stale-status-message issue was fixed in
+   `ab11a4e` and re-verified. *Pending explicit consent:* a hardware session
+   after the Phase 1 firmware handler exists (query status, verified backup,
+   confirmed restore, abort/tamper leaves calibration intact).
 5. **Release** — bump to `0.4.0`, update `PROTOCOL.md`/README/PLAN status, tag
    `v0.4.0` and publish. *(Done 2026-12-25: workspace bumped to `0.4.0`, docs
    updated, annotated tag `v0.4.0` pushed on commit `10e6f6f`; release workflow
@@ -482,7 +529,9 @@ handler exists yet.
    <https://github.com/Ast1o465/cad-mouse-mk2-software/releases/tag/v0.4.0>
    with Windows/Linux binaries and RP2040/RP2350 UF2 assets. Host release only:
    the CADM firmware handler and hardware acceptance remain pending and are not
-   claimed by this release.)*
+   claimed by this release.)* *Follow-up: `v0.4.1` patch release with the
+   stale-refresh-status fix `ab11a4e` and the recorded GUI simulator acceptance
+   (2026-12-25); no firmware changes.*
 
 ### Phase 3 — Milestone 5: host profiles, then validated firmware config
 
@@ -515,14 +564,14 @@ confirmation before copying, and never auto-flash on startup/connect. Release
 ### Immediate work queue
 
 1. Phase 0 and `v0.3.0` are complete; Phase 2 steps 1–3 (serial worker router,
-   simulated CADM device, Device & Calibration tab) and automated simulator tests
-   are complete and committed, and the host release `v0.4.0` is published
-   (<https://github.com/Ast1o465/cad-mouse-mk2-software/releases/tag/v0.4.0>).
-2. With explicit user consent: run the interactive GUI acceptance with
-   `--simulate-serial` (status, backup, tampered-file refusal, preview/diff,
-   confirmed restore, cancel/`ABORT`, `CAL START`) and, separately, implement and
-   build Phase 1 (`CADM v1` firmware handler behind a development flag; never
-   auto-flash).
-3. Only after the firmware handler builds and the user consents: run the hardware
-   session (read-only status, verified backup, confirmed restore, abort/tamper
-   leaves calibration intact). Then proceed to Phase 3 and Phase 4 in order.
+   simulated CADM device, Device & Calibration tab), automated simulator tests,
+   and the interactive GUI acceptance on `--simulate-serial` are complete. Host
+   releases `v0.4.0` and the `v0.4.1` patch (stale-refresh-status fix) are
+   published:
+   <https://github.com/Ast1o465/cad-mouse-mk2-software/releases/tag/v0.4.0>,
+   <https://github.com/Ast1o465/cad-mouse-mk2-software/releases/tag/v0.4.1>.
+2. With explicit user consent: implement and build Phase 1 (`CADM v1` firmware
+   handler behind a development flag; never auto-flash), then run the consented
+   hardware session (read-only status, verified backup, confirmed restore,
+   abort/tamper leaves calibration intact). Then proceed to Phase 3 and Phase 4
+   in order.

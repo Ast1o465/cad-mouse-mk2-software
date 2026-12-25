@@ -501,9 +501,14 @@ calibration identity matching, capability gating, post-confirm identity mismatch
 and an end-to-end simulated-serial state-machine flow (auto refresh, verified
 backup, tampered-file refusal, alternate multi-chunk preview, cancel during a
 `WRITE` with `ABORT` leaving calibration intact, confirmed restore verified by a
-read-back, and `CAL START` accepted/busy). The interactive GUI window and
-hardware sessions have not yet been run; hardware needs the Phase 1 firmware
-handler and explicit consent.
+read-back, and `CAL START` accepted/busy). Interactive GUI acceptance on
+`--simulate-serial` was performed on 2026-12-25 (auto-refresh status, verified
+backup and overwrite refusal, tampered-file refusal, preview/diff, confirmed
+restore with read-back, cancel during a `WRITE` with `ABORT`, and `CAL START`
+accepted/busy), which also surfaced and verified the fix in `ab11a4e` that
+replaces the pending "refreshing..." status text once the follow-up refresh
+finishes. Hardware sessions have not yet been run; hardware needs the Phase 1
+firmware handler and explicit consent.
 
 ## Coexistence with the current firmware serial interface
 
@@ -557,6 +562,7 @@ transport; on hardware, every mutating command is confirmed by the user, a backu
 is read back and verified, and a failed restore leaves the existing calibration
 intact. The mock-transport part is covered by the host-model unit tests
 (`proto_client` and `proto_calibration`), and the full host workflow is covered by
-the simulated-device tests in `serial_worker` and `calibration_view`. Firmware
-handler implementation, interactive GUI acceptance and hardware testing remain
-pending and happen only with explicit user consent.
+the simulated-device tests in `serial_worker` and `calibration_view` plus the
+interactive `--simulate-serial` GUI session on 2026-12-25. Firmware handler
+implementation and hardware testing remain pending and happen only with explicit
+user consent.
