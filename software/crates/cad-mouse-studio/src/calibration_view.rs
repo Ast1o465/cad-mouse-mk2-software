@@ -893,10 +893,36 @@ impl CalibrationPanel {
     fn refresh_failed(&mut self, op: RefreshOp, message: String) {
         self.clear_preview();
         if op.preserve_message {
+            self.finish_preserved_refresh_message(false);
             self.warning = Some(format!("Follow-up device status refresh failed: {message}"));
         } else {
             self.last_error = Some(format!("Device status refresh failed: {message}"));
             self.status_message = "Device status refresh failed.".to_owned();
+        }
+    }
+
+    /// Replaces the pending "refreshing..." wording in the status message of a
+    /// follow-up refresh (started after a restore commit or an accepted
+    /// `CAL START`) once that refresh succeeds or fails.
+    fn finish_preserved_refresh_message(&mut self, refreshed: bool) {
+        const PENDING: [(&str, &str, &str); 2] = [
+            (
+                " Refreshing device status...",
+                " Device status refreshed.",
+                " Device status refresh failed.",
+            ),
+            (
+                "; device status is being refreshed.",
+                "; device status refreshed.",
+                "; device status refresh failed.",
+            ),
+        ];
+        for (pending, ok, failed) in PENDING {
+            if let Some(base) = self.status_message.strip_suffix(pending) {
+                let suffix = if refreshed { ok } else { failed };
+                self.status_message = format!("{base}{suffix}");
+                break;
+            }
         }
     }
 
@@ -1192,6 +1218,7 @@ impl CalibrationPanel {
                                         .to_owned(),
                                 );
                             }
+                            self.finish_preserved_refresh_message(true);
                         } else if invalidated {
                             self.last_error = Some(
                                 "Device calibration changed; the restore preview was cleared. Validate the restore file again and confirm a new preview."
@@ -2899,6 +2926,16 @@ mod tests {
             "{:?}",
             panel.status_message
         );
+        assert!(
+            panel.status_message.ends_with("Device status refreshed."),
+            "{:?}",
+            panel.status_message
+        );
+        assert!(
+            !panel.status_message.contains("Refreshing"),
+            "stale refresh text: {:?}",
+            panel.status_message
+        );
         let restored_status = panel.cal_status.as_ref().expect("status");
         assert_eq!(restored_status.bytes as usize, alternate.len());
         assert_eq!(restored_status.crc32, saved_alternate.crc32);
@@ -2921,6 +2958,16 @@ mod tests {
         pump_idle(&mut serial, &mut panel);
         assert!(panel.last_error.is_none(), "{:?}", panel.last_error);
         assert!(panel.status_message.contains("CAL START accepted"));
+        assert!(
+            panel.status_message.ends_with("device status refreshed."),
+            "{:?}",
+            panel.status_message
+        );
+        assert!(
+            !panel.status_message.contains("being refreshed"),
+            "stale refresh text: {:?}",
+            panel.status_message
+        );
         panel.start_confirmed_cal_start(&mut serial);
         pump_idle(&mut serial, &mut panel);
         let error = panel.last_error.as_deref().expect("busy error");
