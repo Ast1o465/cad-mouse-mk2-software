@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::io::{ErrorKind, Write};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender, TryRecvError};
 use std::thread::{self, JoinHandle};
@@ -9,6 +10,15 @@ use cad_mouse_core::led::{
     sample_ring_colors, tokenize_single_spaces,
 };
 use cad_mouse_core::log::{LineSplitter, LogEvent, parse_log_line};
+use cad_mouse_core::proto::{
+    Command, MessageKind, ProtocolError,
+    decode_line, encode_error, encode_ok, error_codes,
+};
+use cad_mouse_core::proto_calibration::crc32;
+use cad_mouse_core::proto_client::{
+    ClientError, DeviceError, LineOutcome, OutgoingRequest, PendingRequest, ProtocolClient,
+    REPLY_TIMEOUT_MS, Reply,
+};
 use eframe::egui;
 use serialport::{SerialPort, SerialPortInfo, SerialPortType};
 
@@ -84,6 +94,62 @@ impl SerialPortSummary {
     }
 }
 
+/// A `CADM v1` request handed to the serial worker.
+///
+/// Read-only commands use [`CadmRequest::Read`]. Mutating commands must use
+/// [`CadmRequest::Confirmed`] and only after an explicit user confirmation in
+/// the UI; the worker never upgrades a read request into a mutating one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CadmRequest {
+    /// Read-only command sent through `ProtocolClient::begin`.
+    Read(Command),
+    /// User-confirmed command sent through `ProtocolClient::begin_confirmed`.
+    Confirmed(Command),
+}
+
+impl CadmRequest {
+    pub fn command(&self) -> &Command {
+        match self {
+            Self::Read(command) | Self::Confirmed(command) => command,
+        }
+    }
+}
+
+/// Typed outcome of a `CADM v1` request/reply exchange on the serial worker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CadmEvent {
+    /// Matched `OK` reply for the pending request.
+    Reply { reply: Reply, elapsed_ms: u32 },
+    /// Matched `ERR` reply for the pending request.
+    DeviceError { error: DeviceError, elapsed_ms: u32 },
+    /// Device-originated error with sequence `0`; the request stays pending.
+    FrameError(DeviceError),
+    /// Line starting with `CADM ` that failed frame validation; pending request kept.
+    InvalidFrame(String),
+    /// Valid frame for a sequence number the client is not waiting for.
+    UnexpectedReply {
+        seq: u16,
+        kind: MessageKind,
+        code: Option<String>,
+    },
+    /// Reply matched the pending request but was malformed; pending slot cleared.
+    ProtocolViolation(String),
+    /// No valid reply arrived within the reply timeout; pending slot cleared.
+    Timeout {
+        request: PendingRequest,
+        elapsed_ms: u32,
+    },
+    /// The request was not queued (confirmation gate, busy or not connected).
+    Rejected { command: Command, reason: String },
+    /// The framed request could not be written to the serial port.
+    WriteFailed { command: Command, reason: String },
+    /// A pending request was cancelled because the port closed or failed.
+    Cancelled {
+        request: PendingRequest,
+        reason: String,
+    },
+}
+
 /// Events sent from the serial worker thread to the UI thread.
 pub enum SerialEvent {
     Ports(Vec<SerialPortSummary>),
@@ -96,6 +162,8 @@ pub enum SerialEvent {
         raw: String,
         event: LogEvent,
     },
+    /// Typed `CADM v1` protocol event produced by the serial worker router.
+    Cadm(CadmEvent),
     Error(String),
 }
 
@@ -105,6 +173,7 @@ enum SerialCommand {
     Close,
     SetDebugStream(bool),
     SendRaw(String),
+    Cadm(CadmRequest),
     Shutdown,
 }
 
@@ -174,6 +243,12 @@ impl SerialWorker {
         let _ = self.command_tx.send(SerialCommand::SendRaw(command.into()));
     }
 
+    /// Queues one `CADM v1` request. The worker frames it, enforces the single
+    /// in-flight rule and emits [`SerialEvent::Cadm`] outcomes.
+    pub fn send_cadm(&self, request: CadmRequest) {
+        let _ = self.command_tx.send(SerialCommand::Cadm(request));
+    }
+
     pub fn try_recv(&self) -> Result<SerialEvent, TryRecvError> {
         self.event_rx.try_recv()
     }
@@ -199,6 +274,125 @@ fn send_event(event_tx: &SyncSender<SerialEvent>, repaint_ctx: &egui::Context, e
     }
 }
 
+/// Transport-side router around [`ProtocolClient`]: frames requests with
+/// [`CadmRequest`], feeds only `CADM ` lines into the client and returns typed
+/// events instead of panicking or blocking. One request may be pending.
+struct CadmRouter {
+    client: ProtocolClient,
+    pending_started_ms: Option<u64>,
+}
+
+impl CadmRouter {
+    fn new() -> Self {
+        Self {
+            client: ProtocolClient::new(),
+            pending_started_ms: None,
+        }
+    }
+
+    fn queue(&mut self, request: CadmRequest, now_ms: u64) -> Result<OutgoingRequest, CadmEvent> {
+        let result = match &request {
+            CadmRequest::Read(command) => self.client.begin(command, now_ms),
+            CadmRequest::Confirmed(command) => self.client.begin_confirmed(command, now_ms),
+        };
+        match result {
+            Ok(outgoing) => {
+                self.pending_started_ms = Some(now_ms);
+                Ok(outgoing)
+            }
+            Err(error) => Err(CadmEvent::Rejected {
+                command: request.command().clone(),
+                reason: client_error_text(&error),
+            }),
+        }
+    }
+
+    fn cancel(&mut self, reason: &str) -> Option<CadmEvent> {
+        let request = self.client.cancel()?;
+        self.pending_started_ms = None;
+        Some(CadmEvent::Cancelled {
+            request,
+            reason: reason.to_owned(),
+        })
+    }
+
+    fn poll_timeout(&mut self, now_ms: u64) -> Option<CadmEvent> {
+        let request = self.client.poll_timeout(now_ms)?;
+        let started = self.pending_started_ms.take().unwrap_or(now_ms);
+        Some(CadmEvent::Timeout {
+            request,
+            elapsed_ms: elapsed_ms(started, now_ms),
+        })
+    }
+
+    /// Feeds one incoming line. Returns `None` for non-`CADM ` lines.
+    fn handle_line(&mut self, line: &str, now_ms: u64) -> Option<CadmEvent> {
+        if !line.starts_with("CADM ") {
+            return None;
+        }
+        let outcome = self.client.handle_line(line, now_ms);
+        match outcome {
+            LineOutcome::Ignored => None,
+            LineOutcome::Reply(reply) => {
+                let started = self.pending_started_ms.take().unwrap_or(now_ms);
+                Some(CadmEvent::Reply {
+                    reply,
+                    elapsed_ms: elapsed_ms(started, now_ms),
+                })
+            }
+            LineOutcome::DeviceError(error) => {
+                let started = self.pending_started_ms.take().unwrap_or(now_ms);
+                Some(CadmEvent::DeviceError {
+                    error,
+                    elapsed_ms: elapsed_ms(started, now_ms),
+                })
+            }
+            LineOutcome::FrameError(error) => Some(CadmEvent::FrameError(error)),
+            LineOutcome::InvalidFrame(error) => Some(CadmEvent::InvalidFrame(error.to_string())),
+            LineOutcome::UnexpectedReply { seq, kind, code } => {
+                Some(CadmEvent::UnexpectedReply { seq, kind, code })
+            }
+            LineOutcome::ProtocolViolation(message) => {
+                self.pending_started_ms = None;
+                Some(CadmEvent::ProtocolViolation(message))
+            }
+        }
+    }
+}
+
+fn elapsed_ms(started_ms: u64, now_ms: u64) -> u32 {
+    now_ms.saturating_sub(started_ms).min(u64::from(u32::MAX)) as u32
+}
+
+fn client_error_text(error: &ClientError) -> String {
+    match error {
+        ClientError::Busy(seq) => format!("another CADM request is pending (seq {seq})"),
+        ClientError::ConfirmationRequired(name) => {
+            format!("mutating command {name} requires explicit user confirmation")
+        }
+        ClientError::Protocol(error) => format!("protocol error: {error}"),
+    }
+}
+
+fn monotonic_ms(epoch: Instant) -> u64 {
+    epoch.elapsed().as_millis().min(u128::from(u64::MAX)) as u64
+}
+
+/// Single writer queue: every host-to-device line (debug keepalive, LED, CADM)
+/// goes through here so the serial port has exactly one write path.
+fn flush_writer_queue(
+    port: &mut Box<dyn SerialPort>,
+    queue: &mut VecDeque<String>,
+) -> std::io::Result<()> {
+    while let Some(line) = queue.pop_front() {
+        if let Err(error) = write_command(port, &line) {
+            queue.clear();
+            return Err(error);
+        }
+    }
+    Ok(())
+}
+
 fn worker_main(
     command_rx: Receiver<SerialCommand>,
     event_tx: SyncSender<SerialEvent>,
@@ -206,12 +400,15 @@ fn worker_main(
 ) {
     scan_ports(&event_tx, &repaint_ctx);
 
+    let epoch = Instant::now();
     let mut port: Option<Box<dyn SerialPort>> = None;
     let mut port_name = String::new();
     let mut splitter = LineSplitter::new();
     let mut read_buffer = [0u8; 1024];
     let mut debug_stream_on = false;
     let mut last_keepalive = Instant::now();
+    let mut router = CadmRouter::new();
+    let mut tx_queue: VecDeque<String> = VecDeque::new();
 
     loop {
         let command = if port.is_some() {
@@ -234,7 +431,8 @@ fn worker_main(
                     if let Some(active_port) = port.as_mut()
                         && debug_stream_on
                     {
-                        let _ = write_command(active_port, CMD_DEBUG_OFF);
+                        tx_queue.push_back(CMD_DEBUG_OFF.to_owned());
+                        let _ = flush_writer_queue(active_port, &mut tx_queue);
                         thread::sleep(DEBUG_CLOSE_GRACE);
                     }
                     break;
@@ -244,9 +442,14 @@ fn worker_main(
                     if let Some(active_port) = port.as_mut()
                         && debug_stream_on
                     {
-                        let _ = write_command(active_port, CMD_DEBUG_OFF);
+                        tx_queue.push_back(CMD_DEBUG_OFF.to_owned());
+                        let _ = flush_writer_queue(active_port, &mut tx_queue);
                         thread::sleep(DEBUG_CLOSE_GRACE);
                     }
+                    if let Some(event) = router.cancel("serial port closed") {
+                        send_event(&event_tx, &repaint_ctx, SerialEvent::Cadm(event));
+                    }
+                    tx_queue.clear();
                     if port.take().is_some() {
                         debug_stream_on = false;
                         emit_partial_line(&mut splitter, &event_tx, &repaint_ctx, &port_name);
@@ -258,9 +461,15 @@ fn worker_main(
                     }
                 }
                 SerialCommand::SetDebugStream(enabled) => {
-                    if let Some(active_port) = port.as_mut() {
-                        let command = if enabled { CMD_DEBUG_ON } else { CMD_DEBUG_OFF };
-                        match write_command(active_port, command) {
+                    if port.is_some() {
+                        tx_queue.push_back(
+                            if enabled { CMD_DEBUG_ON } else { CMD_DEBUG_OFF }.to_owned(),
+                        );
+                        let result = port
+                            .as_mut()
+                            .map(|active_port| flush_writer_queue(active_port, &mut tx_queue))
+                            .unwrap_or(Ok(()));
+                        match result {
                             Ok(()) => {
                                 debug_stream_on = enabled;
                                 last_keepalive = Instant::now();
@@ -278,11 +487,16 @@ fn worker_main(
                     }
                 }
                 SerialCommand::SendRaw(mut raw_cmd) => {
-                    if !raw_cmd.ends_with('\n') {
-                        raw_cmd.push('\n');
-                    }
-                    if let Some(active_port) = port.as_mut() {
-                        if let Err(err) = write_command(active_port, &raw_cmd) {
+                    if port.is_some() {
+                        if !raw_cmd.ends_with('\n') {
+                            raw_cmd.push('\n');
+                        }
+                        tx_queue.push_back(raw_cmd);
+                        let result = port
+                            .as_mut()
+                            .map(|active_port| flush_writer_queue(active_port, &mut tx_queue))
+                            .unwrap_or(Ok(()));
+                        if let Err(err) = result {
                             send_event(
                                 &event_tx,
                                 &repaint_ctx,
@@ -297,6 +511,45 @@ fn worker_main(
                                 "Serial port is not connected; cannot send LED command.".to_owned(),
                             ),
                         );
+                    }
+                }
+                SerialCommand::Cadm(request) => {
+                    let command = request.command().clone();
+                    if port.is_none() {
+                        send_event(
+                            &event_tx,
+                            &repaint_ctx,
+                            SerialEvent::Cadm(CadmEvent::Rejected {
+                                command,
+                                reason: "serial port is not connected".to_owned(),
+                            }),
+                        );
+                    } else {
+                        match router.queue(request, monotonic_ms(epoch)) {
+                            Ok(outgoing) => {
+                                tx_queue.push_back(outgoing.line.clone());
+                                let result = port
+                                    .as_mut()
+                                    .map(|active_port| {
+                                        flush_writer_queue(active_port, &mut tx_queue)
+                                    })
+                                    .unwrap_or(Ok(()));
+                                if let Err(err) = result {
+                                    router.cancel("serial write failed");
+                                    send_event(
+                                        &event_tx,
+                                        &repaint_ctx,
+                                        SerialEvent::Cadm(CadmEvent::WriteFailed {
+                                            command,
+                                            reason: err.to_string(),
+                                        }),
+                                    );
+                                }
+                            }
+                            Err(event) => {
+                                send_event(&event_tx, &repaint_ctx, SerialEvent::Cadm(event));
+                            }
+                        }
                     }
                 }
                 SerialCommand::Open { name, baud } => {
@@ -316,6 +569,8 @@ fn worker_main(
                                 splitter = LineSplitter::new();
                                 debug_stream_on = false;
                                 last_keepalive = Instant::now();
+                                tx_queue.clear();
+                                router = CadmRouter::new();
                                 send_event(&event_tx, &repaint_ctx, SerialEvent::Opened(summary));
                                 port = Some(opened);
                             }
@@ -335,26 +590,33 @@ fn worker_main(
         }
 
         if let Some(active_port) = port.as_mut() {
-            if debug_stream_on
-                && last_keepalive.elapsed() >= DEBUG_KEEPALIVE_PERIOD
-                && write_command(active_port, CMD_DEBUG_ON).is_ok()
-            {
-                last_keepalive = Instant::now();
+            if debug_stream_on && last_keepalive.elapsed() >= DEBUG_KEEPALIVE_PERIOD {
+                tx_queue.push_back(CMD_DEBUG_ON.to_owned());
+                if flush_writer_queue(active_port, &mut tx_queue).is_ok() {
+                    last_keepalive = Instant::now();
+                }
             }
             match active_port.read(&mut read_buffer) {
                 Ok(0) => {}
                 Ok(length) => {
+                    let now_ms = monotonic_ms(epoch);
                     for raw in splitter.feed(&read_buffer[..length]) {
-                        let event = parse_log_line(&raw);
-                        send_event(
-                            &event_tx,
-                            &repaint_ctx,
-                            SerialEvent::Line {
-                                at: Instant::now(),
-                                raw,
-                                event,
-                            },
-                        );
+                        if raw.starts_with("CADM ") {
+                            if let Some(event) = router.handle_line(&raw, now_ms) {
+                                send_event(&event_tx, &repaint_ctx, SerialEvent::Cadm(event));
+                            }
+                        } else {
+                            let event = parse_log_line(&raw);
+                            send_event(
+                                &event_tx,
+                                &repaint_ctx,
+                                SerialEvent::Line {
+                                    at: Instant::now(),
+                                    raw,
+                                    event,
+                                },
+                            );
+                        }
                     }
                 }
                 Err(err)
@@ -362,6 +624,10 @@ fn worker_main(
                 }
                 Err(err) => {
                     emit_partial_line(&mut splitter, &event_tx, &repaint_ctx, &port_name);
+                    if let Some(event) = router.cancel(&format!("serial read failed: {err}")) {
+                        send_event(&event_tx, &repaint_ctx, SerialEvent::Cadm(event));
+                    }
+                    tx_queue.clear();
                     port = None;
                     debug_stream_on = false;
                     send_event(
@@ -374,6 +640,10 @@ fn worker_main(
                     scan_ports(&event_tx, &repaint_ctx);
                 }
             }
+        }
+
+        if let Some(event) = router.poll_timeout(monotonic_ms(epoch)) {
+            send_event(&event_tx, &repaint_ctx, SerialEvent::Cadm(event));
         }
     }
 }
@@ -454,12 +724,17 @@ fn simulated_main(
         SerialEvent::Ports(vec![simulated.clone()]),
     );
 
+    let epoch = Instant::now();
     let mut connected = false;
     let mut debug_stream_on = false;
     let mut started = Instant::now();
+    let mut last_keepalive = Instant::now();
     let mut tick: u64 = 0;
     let mut sim_led = SimLedState::new();
     let mut sim_live_last: Option<Instant> = None;
+    let mut sim_cadm = SimCadmDevice::new();
+    let mut router = CadmRouter::new();
+    let mut tx_queue: VecDeque<String> = VecDeque::new();
 
     loop {
         loop {
@@ -485,9 +760,14 @@ fn simulated_main(
                         connected = true;
                         debug_stream_on = false;
                         started = Instant::now();
+                        last_keepalive = Instant::now();
                         tick = 0;
                         sim_led.reset_transients();
+                        sim_led.watch = false;
                         sim_live_last = None;
+                        sim_cadm = SimCadmDevice::new();
+                        router = CadmRouter::new();
+                        tx_queue.clear();
                         send_event(
                             &event_tx,
                             &repaint_ctx,
@@ -499,6 +779,10 @@ fn simulated_main(
                     }
                 }
                 Ok(SerialCommand::Close) => {
+                    tx_queue.clear();
+                    if let Some(event) = router.cancel("serial port closed") {
+                        send_event(&event_tx, &repaint_ctx, SerialEvent::Cadm(event));
+                    }
                     if connected {
                         connected = false;
                         debug_stream_on = false;
@@ -513,52 +797,68 @@ fn simulated_main(
                 }
                 Ok(SerialCommand::SetDebugStream(enabled)) => {
                     if connected {
-                        let was_enabled = debug_stream_on;
-                        debug_stream_on = enabled;
-                        if !enabled {
-                            // Firmware disables the LED watch on DBG OFF.
-                            sim_led.watch = false;
-                            sim_live_last = None;
-                        }
-                        // Firmware only announces the transition to ON, but
-                        // always acknowledges OFF.
-                        if enabled && !was_enabled {
-                            send_simulated_line(
-                                &event_tx,
-                                &repaint_ctx,
-                                "Debug stream: ON".to_owned(),
-                            );
-                        } else if !enabled {
-                            send_simulated_line(
-                                &event_tx,
-                                &repaint_ctx,
-                                "Debug stream: OFF".to_owned(),
-                            );
-                        }
+                        tx_queue.push_back(
+                            if enabled { CMD_DEBUG_ON } else { CMD_DEBUG_OFF }.to_owned(),
+                        );
                     }
                 }
                 Ok(SerialCommand::SendRaw(raw_cmd)) => {
                     if connected {
-                        // Preserve all characters except line terminators so
-                        // strict command validation behaves like firmware.
-                        let line = raw_cmd.trim_end_matches(['\r', '\n']);
-                        let now = Instant::now();
-                        let base_t_s = started.elapsed().as_secs_f64();
-                        for reply in handle_simulated_command(
-                            line,
-                            &mut debug_stream_on,
-                            &mut sim_led,
-                            &mut sim_live_last,
-                            now,
-                            base_t_s,
-                        ) {
-                            send_simulated_line(&event_tx, &repaint_ctx, reply);
+                        tx_queue.push_back(raw_cmd);
+                    } else {
+                        send_event(
+                            &event_tx,
+                            &repaint_ctx,
+                            SerialEvent::Error(
+                                "Serial port is not connected; cannot send LED command.".to_owned(),
+                            ),
+                        );
+                    }
+                }
+                Ok(SerialCommand::Cadm(request)) => {
+                    let command = request.command().clone();
+                    if !connected {
+                        send_event(
+                            &event_tx,
+                            &repaint_ctx,
+                            SerialEvent::Cadm(CadmEvent::Rejected {
+                                command,
+                                reason: "serial port is not connected".to_owned(),
+                            }),
+                        );
+                    } else {
+                        match router.queue(request, monotonic_ms(epoch)) {
+                            Ok(outgoing) => tx_queue.push_back(outgoing.line),
+                            Err(event) => {
+                                send_event(&event_tx, &repaint_ctx, SerialEvent::Cadm(event));
+                            }
                         }
                     }
                 }
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => return,
             }
+        }
+
+        if connected {
+            if debug_stream_on && last_keepalive.elapsed() >= DEBUG_KEEPALIVE_PERIOD {
+                tx_queue.push_back(CMD_DEBUG_ON.to_owned());
+                last_keepalive = Instant::now();
+            }
+            flush_simulated_tx_queue(
+                &mut tx_queue,
+                &mut sim_cadm,
+                &mut router,
+                &mut debug_stream_on,
+                &mut sim_led,
+                &mut sim_live_last,
+                epoch,
+                started,
+                &event_tx,
+                &repaint_ctx,
+            );
+        } else {
+            tx_queue.clear();
         }
 
         if connected && debug_stream_on {
@@ -590,8 +890,276 @@ fn simulated_main(
             tick += 1;
         }
 
+        if let Some(event) = router.poll_timeout(monotonic_ms(epoch)) {
+            send_event(&event_tx, &repaint_ctx, SerialEvent::Cadm(event));
+        }
+
         thread::sleep(Duration::from_millis(SIMULATED_READ_PERIOD_MS));
     }
+}
+
+/// Drains the simulated host-to-device writer queue through one path, like the
+/// real worker's [`flush_writer_queue`]. `DBG`/`LED`/raw lines go to the
+/// simulated firmware command handler; `CADM ` lines go to [`SimCadmDevice`]
+/// and its replies are classified by [`CadmRouter`].
+#[allow(clippy::too_many_arguments)]
+fn flush_simulated_tx_queue(
+    queue: &mut VecDeque<String>,
+    device: &mut SimCadmDevice,
+    router: &mut CadmRouter,
+    debug_stream_on: &mut bool,
+    sim_led: &mut SimLedState,
+    sim_live_last: &mut Option<Instant>,
+    epoch: Instant,
+    started: Instant,
+    event_tx: &SyncSender<SerialEvent>,
+    repaint_ctx: &egui::Context,
+) {
+    while let Some(raw) = queue.pop_front() {
+        let line = raw.trim_end_matches(['\r', '\n']);
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with("CADM ") {
+            if let Some(reply) = device.handle_line(line, *debug_stream_on, sim_led.watch)
+                && let Some(event) = router.handle_line(&reply, monotonic_ms(epoch))
+            {
+                send_event(event_tx, repaint_ctx, SerialEvent::Cadm(event));
+            }
+            continue;
+        }
+        let now = Instant::now();
+        let base_t_s = started.elapsed().as_secs_f64();
+        for reply in
+            handle_simulated_command(line, debug_stream_on, sim_led, sim_live_last, now, base_t_s)
+        {
+            send_simulated_line(event_tx, repaint_ctx, reply);
+        }
+    }
+}
+
+#[derive(Debug)]
+struct SimCadmStage {
+    total_bytes: u32,
+    crc32: u32,
+    data: Vec<u8>,
+}
+
+/// Simulated `CADM v1` device used by the `SIMULATED` serial port.
+///
+/// Mirrors the mock device used by `proto_calibration` tests: a default 36-byte
+/// calibration image, read-only status/reads, a staged restore whose failures
+/// discard only the staging file, and `CAL START` entering a busy calibration
+/// state. Reopening the simulated port resets it.
+#[derive(Debug)]
+struct SimCadmDevice {
+    calibration: Option<Vec<u8>>,
+    stage: Option<SimCadmStage>,
+    calibrating: bool,
+}
+
+impl SimCadmDevice {
+    fn new() -> Self {
+        Self {
+            calibration: Some(simulated_default_calibration()),
+            stage: None,
+            calibrating: false,
+        }
+    }
+
+    /// Handles one complete host line. Returns the framed reply for `CADM `
+    /// lines and `None` for debug/LED lines that are not protocol input.
+    fn handle_line(&mut self, line: &str, debug_stream: bool, led_watch: bool) -> Option<String> {
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        if !trimmed.starts_with("CADM ") {
+            return None;
+        }
+        let message = match decode_line(trimmed) {
+            Ok(message) => message,
+            Err(error) => {
+                let code = match error {
+                    ProtocolError::ChecksumMismatch { .. } => error_codes::BAD_CHECKSUM,
+                    ProtocolError::UnsupportedVersion(_) => error_codes::UNSUPPORTED_VERSION,
+                    _ => error_codes::BAD_LINE,
+                };
+                return Some(sim_error_frame(0, code, ""));
+            }
+        };
+        if message.kind != MessageKind::Command || message.seq == 0 {
+            return Some(sim_error_frame(0, error_codes::BAD_LINE, ""));
+        }
+        let seq = message.seq;
+        let command = match Command::parse(&message.body) {
+            Ok(command) => command,
+            Err(ProtocolError::UnknownCommand(_)) => {
+                return Some(sim_error_frame(seq, error_codes::UNKNOWN_COMMAND, ""));
+            }
+            Err(_) => return Some(sim_error_frame(seq, error_codes::BAD_ARGS, "")),
+        };
+        if command.validate().is_err() {
+            return Some(sim_error_frame(seq, error_codes::BAD_ARGS, ""));
+        }
+        Some(self.dispatch(seq, command, debug_stream, led_watch))
+    }
+
+    fn dispatch(
+        &mut self,
+        seq: u16,
+        command: Command,
+        debug_stream: bool,
+        led_watch: bool,
+    ) -> String {
+        match command {
+            Command::Ping => sim_ok_frame(seq, "PING"),
+            Command::Info => sim_ok_frame(seq, SIM_CADM_INFO),
+            Command::Status => {
+                let state = if self.calibrating {
+                    "CALIBRATE_COLLECT"
+                } else {
+                    "RUNNING"
+                };
+                let cal_load = if self.calibration.is_some() {
+                    "file"
+                } else {
+                    "missing"
+                };
+                sim_ok_frame(
+                    seq,
+                    &format!(
+                        "STATUS state={state} cal_load={cal_load} sensor=ok debug_stream={} led_watch={}",
+                        u8::from(debug_stream),
+                        u8::from(led_watch)
+                    ),
+                )
+            }
+            Command::CalStatus => match &self.calibration {
+                Some(data) => sim_ok_frame(
+                    seq,
+                    &format!(
+                        "CAL STATUS present=1 bytes={} crc32={:08X}",
+                        data.len(),
+                        crc32(data)
+                    ),
+                ),
+                None => sim_ok_frame(seq, "CAL STATUS present=0 bytes=0 crc32=00000000"),
+            },
+            Command::CalRead { offset, length } => {
+                let Some(data) = &self.calibration else {
+                    return sim_error_frame(seq, error_codes::NO_CALIBRATION, "");
+                };
+                let start = offset as usize;
+                let end = start + usize::from(length);
+                if end > data.len() {
+                    return sim_error_frame(
+                        seq,
+                        error_codes::OUT_OF_RANGE,
+                        &format!("offset={offset} len={length} total={}", data.len()),
+                    );
+                }
+                let chunk = &data[start..end];
+                sim_ok_frame(
+                    seq,
+                    &format!(
+                        "CAL READ offset={offset} len={} total={} crc32={:08X} data={}",
+                        chunk.len(),
+                        data.len(),
+                        crc32(data),
+                        encode_sim_hex(chunk)
+                    ),
+                )
+            }
+            Command::CalStart => {
+                if self.stage.is_some() || self.calibrating {
+                    return sim_error_frame(seq, error_codes::BUSY, "");
+                }
+                self.calibrating = true;
+                sim_ok_frame(seq, "CAL START")
+            }
+            Command::CalStageBegin { total_bytes, crc32 } => {
+                if self.stage.is_some() {
+                    return sim_error_frame(seq, error_codes::STAGE_ACTIVE, "");
+                }
+                if self.calibrating {
+                    return sim_error_frame(seq, error_codes::BUSY, "");
+                }
+                self.stage = Some(SimCadmStage {
+                    total_bytes,
+                    crc32,
+                    data: Vec::with_capacity(total_bytes as usize),
+                });
+                sim_ok_frame(seq, "CAL STAGE BEGIN next=0")
+            }
+            Command::CalStageWrite { offset, data } => {
+                let Some(stage) = self.stage.as_mut() else {
+                    return sim_error_frame(seq, error_codes::NO_STAGE, "");
+                };
+                let next = offset.checked_add(data.len() as u32);
+                if offset != stage.data.len() as u32
+                    || next.is_none_or(|next| next > stage.total_bytes)
+                {
+                    return sim_error_frame(
+                        seq,
+                        error_codes::OUT_OF_RANGE,
+                        &format!("offset={offset}"),
+                    );
+                }
+                stage.data.extend_from_slice(&data);
+                sim_ok_frame(seq, &format!("CAL STAGE WRITE next={}", stage.data.len()))
+            }
+            Command::CalStageCommit => {
+                let Some(stage) = self.stage.take() else {
+                    return sim_error_frame(seq, error_codes::NO_STAGE, "");
+                };
+                if stage.data.len() != stage.total_bytes as usize {
+                    return sim_error_frame(seq, error_codes::STAGE_INCOMPLETE, "");
+                }
+                let actual = crc32(&stage.data);
+                if actual != stage.crc32 {
+                    return sim_error_frame(seq, error_codes::STAGE_CRC_MISMATCH, "");
+                }
+                let bytes = stage.data.len();
+                self.calibration = Some(stage.data);
+                sim_ok_frame(
+                    seq,
+                    &format!("CAL STAGE COMMIT bytes={bytes} crc32={actual:08X}"),
+                )
+            }
+            Command::CalStageAbort => {
+                self.stage = None;
+                sim_ok_frame(seq, "CAL STAGE ABORT")
+            }
+        }
+    }
+}
+
+const SIM_CADM_INFO: &str = "INFO proto=1 fw=0.4.0-dev board=rp2040 caps=debug_stream,led,cal_status,cal_read,cal_start,cal_stage";
+
+fn simulated_default_calibration() -> Vec<u8> {
+    // Current `/calibration.bin`: float[3] magnetic moments + float[6] offsets
+    // in little-endian (36 bytes on both RP2040 and RP2350).
+    let moments: [f32; 3] = [0.512, 0.498, 0.507];
+    let offsets: [f32; 6] = [0.012, -0.008, 0.004, -0.011, 0.006, -0.003];
+    let mut image = Vec::with_capacity(36);
+    for value in moments.into_iter().chain(offsets) {
+        image.extend_from_slice(&value.to_le_bytes());
+    }
+    image
+}
+
+fn encode_sim_hex(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &byte in bytes {
+        out.push_str(&format!("{byte:02X}"));
+    }
+    out
+}
+
+fn sim_ok_frame(seq: u16, body: &str) -> String {
+    encode_ok(seq, body).expect("simulated CADM OK reply must be a valid frame")
+}
+
+fn sim_error_frame(seq: u16, code: &str, detail: &str) -> String {
+    encode_error(seq, code, detail).expect("simulated CADM ERR reply must be a valid frame")
 }
 
 struct SimPreview {
@@ -1625,5 +2193,810 @@ mod tests {
             ),
             Vec::<String>::new()
         );
+    }
+
+    use cad_mouse_core::proto_calibration::{
+        assemble_backup, build_backup_requests, build_restore_plan,
+    };
+    use cad_mouse_core::proto_client::{
+        CalStatusReply, parse_cal_read, parse_cal_status, parse_info, parse_status,
+    };
+
+    fn sim_exchange(
+        router: &mut CadmRouter,
+        device: &mut SimCadmDevice,
+        request: CadmRequest,
+        now_ms: u64,
+    ) -> CadmEvent {
+        let outgoing = router.queue(request, now_ms).expect("request should queue");
+        let reply = device
+            .handle_line(&outgoing.line, true, false)
+            .expect("simulated device should answer CADM lines");
+        router
+            .handle_line(&reply, now_ms + 1)
+            .expect("router should classify CADM replies")
+    }
+
+    fn expect_sim_reply(event: CadmEvent) -> Reply {
+        match event {
+            CadmEvent::Reply { reply, .. } => reply,
+            other => panic!("expected CADM OK reply, got {other:?}"),
+        }
+    }
+
+    fn expect_sim_device_error(event: CadmEvent) -> DeviceError {
+        match event {
+            CadmEvent::DeviceError { error, .. } => error,
+            other => panic!("expected CADM ERR reply, got {other:?}"),
+        }
+    }
+
+    fn sim_cal_status(
+        router: &mut CadmRouter,
+        device: &mut SimCadmDevice,
+        now_ms: u64,
+    ) -> CalStatusReply {
+        let reply = expect_sim_reply(sim_exchange(
+            router,
+            device,
+            CadmRequest::Read(Command::CalStatus),
+            now_ms,
+        ));
+        parse_cal_status(&reply).expect("valid CAL STATUS reply")
+    }
+
+    fn sim_backup(
+        router: &mut CadmRouter,
+        device: &mut SimCadmDevice,
+        total_bytes: u32,
+        now_ms: u64,
+    ) -> Vec<u8> {
+        let requests = build_backup_requests(total_bytes).expect("backup request plan");
+        let mut chunks = Vec::with_capacity(requests.len());
+        for (index, command) in requests.into_iter().enumerate() {
+            let reply = expect_sim_reply(sim_exchange(
+                router,
+                device,
+                CadmRequest::Read(command),
+                now_ms + index as u64,
+            ));
+            chunks.push(parse_cal_read(&reply).expect("valid CAL READ reply"));
+        }
+        assemble_backup(&chunks).expect("valid assembled backup")
+    }
+
+    #[test]
+    fn simulated_cadm_backup_and_restore_round_trip() {
+        let mut device = SimCadmDevice::new();
+        let original = device.calibration.clone().expect("default calibration");
+        assert_eq!(original.len(), 36);
+        let mut router = CadmRouter::new();
+
+        let ping = expect_sim_reply(sim_exchange(
+            &mut router,
+            &mut device,
+            CadmRequest::Read(Command::Ping),
+            10,
+        ));
+        assert_eq!(ping.command, Command::Ping);
+        assert!(ping.fields.is_empty());
+
+        let reply = expect_sim_reply(sim_exchange(
+            &mut router,
+            &mut device,
+            CadmRequest::Read(Command::Info),
+            20,
+        ));
+        let info = parse_info(&reply).expect("INFO reply");
+        assert_eq!(info.proto, 1);
+        assert_eq!(info.fw, "0.4.0-dev");
+        assert_eq!(info.board, "rp2040");
+        assert_eq!(
+            info.caps,
+            [
+                "debug_stream",
+                "led",
+                "cal_status",
+                "cal_read",
+                "cal_start",
+                "cal_stage"
+            ]
+        );
+
+        let reply = expect_sim_reply(sim_exchange(
+            &mut router,
+            &mut device,
+            CadmRequest::Read(Command::Status),
+            30,
+        ));
+        let status = parse_status(&reply).expect("STATUS reply");
+        assert_eq!(status.state, "RUNNING");
+        assert_eq!(status.cal_load, "file");
+        assert_eq!(status.sensor, "ok");
+        assert!(status.debug_stream);
+        assert!(!status.led_watch);
+
+        let cal = sim_cal_status(&mut router, &mut device, 40);
+        assert!(cal.present);
+        assert_eq!(cal.bytes, 36);
+        assert_eq!(cal.crc32, crc32(&original));
+        assert!(cal.stats.is_none());
+        assert_eq!(
+            sim_backup(&mut router, &mut device, cal.bytes, 50),
+            original
+        );
+
+        let out_of_range = expect_sim_device_error(sim_exchange(
+            &mut router,
+            &mut device,
+            CadmRequest::Read(Command::CalRead {
+                offset: 32,
+                length: 8,
+            }),
+            60,
+        ));
+        assert_eq!(out_of_range.code, error_codes::OUT_OF_RANGE);
+        assert!(
+            out_of_range.detail.contains("total=36"),
+            "{}",
+            out_of_range.detail
+        );
+
+        let replacement: Vec<u8> = (0..70u32).map(|value| (value * 5 + 3) as u8).collect();
+        let plan = build_restore_plan(&replacement).expect("restore plan");
+        assert_eq!(plan.commands.len(), 4);
+        for (index, command) in plan.commands.iter().cloned().enumerate() {
+            let reply = expect_sim_reply(sim_exchange(
+                &mut router,
+                &mut device,
+                CadmRequest::Confirmed(command),
+                70 + index as u64,
+            ));
+            match index {
+                0 => {
+                    assert_eq!(reply.command.name(), "CAL STAGE BEGIN");
+                    assert_eq!(reply.fields.get("next").map(String::as_str), Some("0"));
+                }
+                1 => {
+                    assert_eq!(reply.command.name(), "CAL STAGE WRITE");
+                    assert_eq!(reply.fields.get("next").map(String::as_str), Some("64"));
+                }
+                2 => {
+                    assert_eq!(reply.command.name(), "CAL STAGE WRITE");
+                    assert_eq!(reply.fields.get("next").map(String::as_str), Some("70"));
+                }
+                _ => {
+                    assert_eq!(reply.command.name(), "CAL STAGE COMMIT");
+                    assert_eq!(reply.fields.get("bytes").map(String::as_str), Some("70"));
+                    assert_eq!(
+                        reply.fields.get("crc32"),
+                        Some(&format!("{:08X}", crc32(&replacement)))
+                    );
+                }
+            }
+        }
+        assert!(device.stage.is_none());
+        let cal = sim_cal_status(&mut router, &mut device, 80);
+        assert!(cal.present);
+        assert_eq!(cal.bytes, 70);
+        assert_eq!(cal.crc32, crc32(&replacement));
+        assert_eq!(
+            sim_backup(&mut router, &mut device, cal.bytes, 90),
+            replacement
+        );
+    }
+
+    #[test]
+    fn simulated_cadm_mutating_requests_need_confirmation() {
+        let mut device = SimCadmDevice::new();
+        let original = device.calibration.clone().expect("default calibration");
+        let mut router = CadmRouter::new();
+
+        let mutating = [
+            Command::CalStart,
+            Command::CalStageBegin {
+                total_bytes: 36,
+                crc32: crc32(&original),
+            },
+            Command::CalStageWrite {
+                offset: 0,
+                data: original[..8].to_vec(),
+            },
+            Command::CalStageCommit,
+            Command::CalStageAbort,
+        ];
+        for command in mutating {
+            match router.queue(CadmRequest::Read(command.clone()), 100) {
+                Err(CadmEvent::Rejected {
+                    command: rejected,
+                    reason,
+                }) => {
+                    assert_eq!(rejected, command);
+                    assert!(
+                        reason.contains("requires explicit user confirmation"),
+                        "{reason}"
+                    );
+                }
+                other => panic!(
+                    "expected {} to require confirmation, got {other:?}",
+                    command.name()
+                ),
+            }
+        }
+
+        // Rejected requests never occupy the single pending slot.
+        let outgoing = router
+            .queue(CadmRequest::Read(Command::Ping), 101)
+            .expect("PING should queue");
+        assert_eq!(outgoing.seq, 1);
+        let reply = device
+            .handle_line(&outgoing.line, true, false)
+            .expect("PING reply");
+        assert!(matches!(
+            router.handle_line(&reply, 102),
+            Some(CadmEvent::Reply { .. })
+        ));
+        assert_eq!(device.calibration.as_deref(), Some(original.as_slice()));
+        assert!(device.stage.is_none());
+        assert!(!device.calibrating);
+        let cal = sim_cal_status(&mut router, &mut device, 110);
+        assert_eq!(cal.crc32, crc32(&original));
+    }
+
+    #[test]
+    fn simulated_cadm_failed_commit_and_abort_keep_calibration() {
+        let mut device = SimCadmDevice::new();
+        let original = device.calibration.clone().expect("default calibration");
+        let original_crc = crc32(&original);
+        let mut router = CadmRouter::new();
+        let candidate: Vec<u8> = (0..70u32).map(|value| (value * 3 + 1) as u8).collect();
+
+        // Tampered chunk: CRC mismatch at commit discards only the stage.
+        let mut tampered = build_restore_plan(&candidate).expect("plan");
+        if let Command::CalStageWrite { data, .. } = &mut tampered.commands[1] {
+            data[0] ^= 0xFF;
+        }
+        for (index, command) in tampered.commands.iter().cloned().enumerate() {
+            let event = sim_exchange(
+                &mut router,
+                &mut device,
+                CadmRequest::Confirmed(command),
+                100 + index as u64,
+            );
+            if index + 1 == tampered.commands.len() {
+                let error = expect_sim_device_error(event);
+                assert_eq!(error.code, error_codes::STAGE_CRC_MISMATCH);
+            } else {
+                expect_sim_reply(event);
+            }
+        }
+        assert!(device.stage.is_none());
+        assert_eq!(device.calibration.as_deref(), Some(original.as_slice()));
+        assert_eq!(
+            sim_cal_status(&mut router, &mut device, 110).crc32,
+            original_crc
+        );
+        let write_after_failed_commit = expect_sim_device_error(sim_exchange(
+            &mut router,
+            &mut device,
+            CadmRequest::Confirmed(Command::CalStageWrite {
+                offset: 0,
+                data: candidate[..8].to_vec(),
+            }),
+            111,
+        ));
+        assert_eq!(write_after_failed_commit.code, error_codes::NO_STAGE);
+
+        // Incomplete commit discards the stage and keeps the old calibration.
+        let plan = build_restore_plan(&candidate).expect("plan");
+        expect_sim_reply(sim_exchange(
+            &mut router,
+            &mut device,
+            CadmRequest::Confirmed(plan.commands[0].clone()),
+            120,
+        ));
+        expect_sim_reply(sim_exchange(
+            &mut router,
+            &mut device,
+            CadmRequest::Confirmed(plan.commands[1].clone()),
+            121,
+        ));
+        let incomplete = expect_sim_device_error(sim_exchange(
+            &mut router,
+            &mut device,
+            CadmRequest::Confirmed(Command::CalStageCommit),
+            122,
+        ));
+        assert_eq!(incomplete.code, error_codes::STAGE_INCOMPLETE);
+        assert!(device.stage.is_none());
+        assert_eq!(device.calibration.as_deref(), Some(original.as_slice()));
+
+        // Abort mid-upload discards the stage and is idempotent.
+        expect_sim_reply(sim_exchange(
+            &mut router,
+            &mut device,
+            CadmRequest::Confirmed(plan.commands[0].clone()),
+            130,
+        ));
+        expect_sim_reply(sim_exchange(
+            &mut router,
+            &mut device,
+            CadmRequest::Confirmed(plan.commands[1].clone()),
+            131,
+        ));
+        let aborted = expect_sim_reply(sim_exchange(
+            &mut router,
+            &mut device,
+            CadmRequest::Confirmed(Command::CalStageAbort),
+            132,
+        ));
+        assert_eq!(aborted.command, Command::CalStageAbort);
+        let aborted_again = expect_sim_reply(sim_exchange(
+            &mut router,
+            &mut device,
+            CadmRequest::Confirmed(Command::CalStageAbort),
+            133,
+        ));
+        assert_eq!(aborted_again.command, Command::CalStageAbort);
+        assert!(device.stage.is_none());
+        assert_eq!(
+            sim_cal_status(&mut router, &mut device, 134).crc32,
+            original_crc
+        );
+        let commit_after_abort = expect_sim_device_error(sim_exchange(
+            &mut router,
+            &mut device,
+            CadmRequest::Confirmed(Command::CalStageCommit),
+            135,
+        ));
+        assert_eq!(commit_after_abort.code, error_codes::NO_STAGE);
+
+        // A non-sequential write is rejected without advancing the stage, and
+        // the upload can continue from the unchanged offset and commit cleanly.
+        let plan = build_restore_plan(&candidate).expect("plan");
+        expect_sim_reply(sim_exchange(
+            &mut router,
+            &mut device,
+            CadmRequest::Confirmed(plan.commands[0].clone()),
+            140,
+        ));
+        let reply = expect_sim_reply(sim_exchange(
+            &mut router,
+            &mut device,
+            CadmRequest::Confirmed(Command::CalStageWrite {
+                offset: 0,
+                data: candidate[..5].to_vec(),
+            }),
+            141,
+        ));
+        assert_eq!(reply.fields.get("next").map(String::as_str), Some("5"));
+        let error = expect_sim_device_error(sim_exchange(
+            &mut router,
+            &mut device,
+            CadmRequest::Confirmed(Command::CalStageWrite {
+                offset: 6,
+                data: candidate[5..12].to_vec(),
+            }),
+            142,
+        ));
+        assert_eq!(error.code, error_codes::OUT_OF_RANGE);
+        assert_eq!(device.stage.as_ref().map(|stage| stage.data.len()), Some(5));
+        let reply = expect_sim_reply(sim_exchange(
+            &mut router,
+            &mut device,
+            CadmRequest::Confirmed(Command::CalStageWrite {
+                offset: 5,
+                data: candidate[5..69].to_vec(),
+            }),
+            143,
+        ));
+        assert_eq!(reply.fields.get("next").map(String::as_str), Some("69"));
+        let reply = expect_sim_reply(sim_exchange(
+            &mut router,
+            &mut device,
+            CadmRequest::Confirmed(Command::CalStageWrite {
+                offset: 69,
+                data: candidate[69..].to_vec(),
+            }),
+            144,
+        ));
+        assert_eq!(reply.fields.get("next").map(String::as_str), Some("70"));
+        let committed = expect_sim_reply(sim_exchange(
+            &mut router,
+            &mut device,
+            CadmRequest::Confirmed(Command::CalStageCommit),
+            145,
+        ));
+        assert_eq!(
+            committed.fields.get("bytes").map(String::as_str),
+            Some("70")
+        );
+        assert_eq!(
+            committed.fields.get("crc32"),
+            Some(&format!("{:08X}", crc32(&candidate)))
+        );
+        assert_eq!(device.calibration.as_deref(), Some(candidate.as_slice()));
+    }
+
+    #[test]
+    fn simulated_cadm_start_busy_and_stage_errors() {
+        let mut device = SimCadmDevice::new();
+        let original = device.calibration.clone().expect("default calibration");
+        let original_crc = crc32(&original);
+        let mut router = CadmRouter::new();
+
+        // No stage is open on a fresh device; ABORT is idempotent.
+        let error = expect_sim_device_error(sim_exchange(
+            &mut router,
+            &mut device,
+            CadmRequest::Confirmed(Command::CalStageCommit),
+            10,
+        ));
+        assert_eq!(error.code, error_codes::NO_STAGE);
+        let error = expect_sim_device_error(sim_exchange(
+            &mut router,
+            &mut device,
+            CadmRequest::Confirmed(Command::CalStageWrite {
+                offset: 0,
+                data: vec![0; 4],
+            }),
+            11,
+        ));
+        assert_eq!(error.code, error_codes::NO_STAGE);
+        expect_sim_reply(sim_exchange(
+            &mut router,
+            &mut device,
+            CadmRequest::Confirmed(Command::CalStageAbort),
+            12,
+        ));
+
+        // A second BEGIN while staging is active is rejected.
+        let begin = Command::CalStageBegin {
+            total_bytes: original.len() as u32,
+            crc32: original_crc,
+        };
+        expect_sim_reply(sim_exchange(
+            &mut router,
+            &mut device,
+            CadmRequest::Confirmed(begin.clone()),
+            13,
+        ));
+        let active = expect_sim_device_error(sim_exchange(
+            &mut router,
+            &mut device,
+            CadmRequest::Confirmed(begin.clone()),
+            14,
+        ));
+        assert_eq!(active.code, error_codes::STAGE_ACTIVE);
+        assert_eq!(
+            device.stage.as_ref().map(|stage| stage.total_bytes),
+            Some(36)
+        );
+        expect_sim_reply(sim_exchange(
+            &mut router,
+            &mut device,
+            CadmRequest::Confirmed(Command::CalStageAbort),
+            15,
+        ));
+        assert!(device.stage.is_none());
+
+        // CAL START is accepted once; calibration is then busy and BEGIN refused.
+        let started = expect_sim_reply(sim_exchange(
+            &mut router,
+            &mut device,
+            CadmRequest::Confirmed(Command::CalStart),
+            16,
+        ));
+        assert_eq!(started.command, Command::CalStart);
+        let error = expect_sim_device_error(sim_exchange(
+            &mut router,
+            &mut device,
+            CadmRequest::Confirmed(Command::CalStart),
+            17,
+        ));
+        assert_eq!(error.code, error_codes::BUSY);
+        let error = expect_sim_device_error(sim_exchange(
+            &mut router,
+            &mut device,
+            CadmRequest::Confirmed(begin),
+            18,
+        ));
+        assert_eq!(error.code, error_codes::BUSY);
+        assert!(device.stage.is_none());
+        let reply = expect_sim_reply(sim_exchange(
+            &mut router,
+            &mut device,
+            CadmRequest::Read(Command::Status),
+            19,
+        ));
+        let status = parse_status(&reply).expect("STATUS reply");
+        assert_eq!(status.state, "CALIBRATE_COLLECT");
+        assert_eq!(status.cal_load, "file");
+        // CAL START leaves the existing calibration file untouched.
+        let cal = sim_cal_status(&mut router, &mut device, 20);
+        assert!(cal.present);
+        assert_eq!(cal.bytes, 36);
+        assert_eq!(cal.crc32, original_crc);
+    }
+
+    #[test]
+    fn simulated_cadm_rejects_corrupt_frames_and_keeps_pending() {
+        let mut device = SimCadmDevice::new();
+        let mut router = CadmRouter::new();
+        let outgoing = router
+            .queue(CadmRequest::Read(Command::Ping), 100)
+            .expect("PING queued");
+        let payload = outgoing
+            .line
+            .rsplit_once(" *")
+            .expect("checksum separator")
+            .0;
+        // PING's CRC-16 is 8ADC, so 0000 is guaranteed wrong.
+        let bad_checksum_line = format!("{payload} *0000\n");
+        let reply = device
+            .handle_line(&bad_checksum_line, true, false)
+            .expect("bad_checksum reply");
+        match router.handle_line(&reply, 101) {
+            Some(CadmEvent::FrameError(error)) => {
+                assert_eq!(error.seq, 0);
+                assert_eq!(error.code, error_codes::BAD_CHECKSUM);
+            }
+            other => panic!("expected bad_checksum frame error, got {other:?}"),
+        }
+        assert!(
+            router.client.pending().is_some(),
+            "sequence-0 error must keep the pending request"
+        );
+        let reply = device
+            .handle_line(&outgoing.line, true, false)
+            .expect("PING reply");
+        match router.handle_line(&reply, 102) {
+            Some(CadmEvent::Reply { reply, elapsed_ms }) => {
+                assert_eq!(reply.command, Command::Ping);
+                assert_eq!(elapsed_ms, 2);
+            }
+            other => panic!("expected PING reply, got {other:?}"),
+        }
+
+        // A CADM line that cannot be decoded at all gets bad_line, sequence 0.
+        let reply = device
+            .handle_line("CADM v1 5 PING", true, false)
+            .expect("bad_line reply");
+        match router.handle_line(&reply, 103) {
+            Some(CadmEvent::FrameError(error)) => {
+                assert_eq!(error.seq, 0);
+                assert_eq!(error.code, error_codes::BAD_LINE);
+            }
+            other => panic!("expected bad_line frame error, got {other:?}"),
+        }
+
+        // A valid CADM frame for an unexpected sequence is surfaced.
+        let stray = encode_ok(77, "PING").expect("stray OK frame");
+        assert!(matches!(
+            router.handle_line(&stray, 104),
+            Some(CadmEvent::UnexpectedReply {
+                seq: 77,
+                kind: MessageKind::Ok,
+                code: None
+            })
+        ));
+
+        // Debug/LED/raw lines are not CADM input.
+        assert!(
+            device
+                .handle_line("Raw Sensor Data: 1, 2, 3", true, false)
+                .is_none()
+        );
+        assert!(device.handle_line("LED INFO", true, false).is_none());
+        assert!(device.handle_line("", true, false).is_none());
+        assert!(router.handle_line("not a frame", 105).is_none());
+    }
+
+    #[test]
+    fn cadm_router_times_out_busy_and_cancels() {
+        let mut router = CadmRouter::new();
+        let outgoing = router
+            .queue(CadmRequest::Read(Command::Status), 1_000)
+            .expect("queued");
+        assert_eq!(outgoing.seq, 1);
+        assert_eq!(outgoing.deadline_ms, 1_000 + REPLY_TIMEOUT_MS);
+        match router.queue(CadmRequest::Read(Command::Ping), 1_001) {
+            Err(CadmEvent::Rejected { command, reason }) => {
+                assert_eq!(command, Command::Ping);
+                assert!(
+                    reason.contains("another CADM request is pending"),
+                    "{reason}"
+                );
+                assert!(reason.contains("seq 1"), "{reason}");
+            }
+            other => panic!("expected busy rejection, got {other:?}"),
+        }
+        assert!(router.poll_timeout(1_000 + REPLY_TIMEOUT_MS - 1).is_none());
+        match router.poll_timeout(1_000 + REPLY_TIMEOUT_MS) {
+            Some(CadmEvent::Timeout {
+                request,
+                elapsed_ms,
+            }) => {
+                assert_eq!(request.seq, outgoing.seq);
+                assert_eq!(request.command, Command::Status);
+                assert_eq!(elapsed_ms, REPLY_TIMEOUT_MS as u32);
+                assert!(!request.confirmed);
+            }
+            other => panic!("expected timeout, got {other:?}"),
+        }
+        assert!(router.poll_timeout(5_000).is_none());
+
+        // Timeout frees the slot and the sequence advances.
+        let next = router
+            .queue(CadmRequest::Confirmed(Command::CalStart), 2_000)
+            .expect("queued after timeout");
+        assert_eq!(next.seq, 2);
+        match router.cancel("serial port closed") {
+            Some(CadmEvent::Cancelled { request, reason }) => {
+                assert_eq!(request.seq, next.seq);
+                assert_eq!(request.command, Command::CalStart);
+                assert!(request.confirmed);
+                assert_eq!(reason, "serial port closed");
+            }
+            other => panic!("expected cancellation, got {other:?}"),
+        }
+        assert!(router.cancel("again").is_none());
+    }
+
+    fn wait_for_simulated_event(
+        worker: &SerialWorker,
+        deadline: Instant,
+        mut predicate: impl FnMut(&SerialEvent) -> bool,
+    ) -> SerialEvent {
+        loop {
+            match worker.try_recv() {
+                Ok(event) => {
+                    if predicate(&event) {
+                        return event;
+                    }
+                }
+                Err(TryRecvError::Empty) => {
+                    assert!(
+                        Instant::now() < deadline,
+                        "timed out waiting for simulated serial event"
+                    );
+                    thread::sleep(Duration::from_millis(2));
+                }
+                Err(TryRecvError::Disconnected) => panic!("simulated serial worker disconnected"),
+            }
+        }
+    }
+
+    fn wait_for_cadm_event(worker: &SerialWorker, deadline: Instant) -> CadmEvent {
+        match wait_for_simulated_event(worker, deadline, |event| {
+            matches!(event, SerialEvent::Cadm(_))
+        }) {
+            SerialEvent::Cadm(event) => event,
+            _ => unreachable!("predicate selected a CADM event"),
+        }
+    }
+
+    #[test]
+    fn simulated_worker_routes_cadm_through_writer_queue() {
+        let worker = SerialWorker::spawn_simulated(egui::Context::default());
+        let deadline = Instant::now() + Duration::from_secs(10);
+
+        match wait_for_simulated_event(&worker, deadline, |event| {
+            matches!(event, SerialEvent::Ports(_))
+        }) {
+            SerialEvent::Ports(ports) => {
+                assert_eq!(ports.len(), 1);
+                assert_eq!(ports[0].name, SIMULATED_PORT_NAME);
+                assert!(ports[0].simulated);
+            }
+            _ => unreachable!("predicate selected a ports event"),
+        }
+
+        worker.open(SIMULATED_PORT_NAME, DEFAULT_BAUD);
+        match wait_for_simulated_event(&worker, deadline, |event| {
+            matches!(event, SerialEvent::Opened(_))
+        }) {
+            SerialEvent::Opened(port) => assert!(port.simulated),
+            _ => unreachable!("predicate selected an opened event"),
+        }
+
+        // Read-only INFO works without enabling the debug stream.
+        worker.send_cadm(CadmRequest::Read(Command::Info));
+        let info = match wait_for_cadm_event(&worker, deadline) {
+            CadmEvent::Reply { reply, .. } => parse_info(&reply).expect("INFO reply"),
+            other => panic!("expected INFO reply, got {other:?}"),
+        };
+        assert_eq!(info.fw, "0.4.0-dev");
+        assert!(info.caps.iter().any(|cap| cap == "cal_stage"));
+
+        // Unconfirmed mutating request is rejected by the worker gate.
+        worker.send_cadm(CadmRequest::Read(Command::CalStart));
+        match wait_for_cadm_event(&worker, deadline) {
+            CadmEvent::Rejected { command, reason } => {
+                assert_eq!(command, Command::CalStart);
+                assert!(
+                    reason.contains("requires explicit user confirmation"),
+                    "{reason}"
+                );
+            }
+            other => panic!("expected confirmation rejection, got {other:?}"),
+        }
+
+        // Default calibration metadata and read-back.
+        let default_image = simulated_default_calibration();
+        worker.send_cadm(CadmRequest::Read(Command::CalStatus));
+        let cal = match wait_for_cadm_event(&worker, deadline) {
+            CadmEvent::Reply { reply, .. } => parse_cal_status(&reply).expect("CAL STATUS"),
+            other => panic!("expected CAL STATUS reply, got {other:?}"),
+        };
+        assert!(cal.present);
+        assert_eq!(cal.bytes, 36);
+        assert_eq!(cal.crc32, crc32(&default_image));
+
+        // Confirmed restore: BEGIN + WRITE + COMMIT through the worker queue.
+        let replacement: Vec<u8> = (0..36u32).map(|value| (value * 7 + 1) as u8).collect();
+        let plan = build_restore_plan(&replacement).expect("restore plan");
+        assert_eq!(plan.commands.len(), 3);
+        for command in &plan.commands {
+            worker.send_cadm(CadmRequest::Confirmed(command.clone()));
+            match wait_for_cadm_event(&worker, deadline) {
+                CadmEvent::Reply { reply, .. } => assert_eq!(&reply.command, command),
+                other => panic!(
+                    "expected restore reply for {}, got {other:?}",
+                    command.name()
+                ),
+            }
+        }
+
+        worker.send_cadm(CadmRequest::Read(Command::CalStatus));
+        let cal = match wait_for_cadm_event(&worker, deadline) {
+            CadmEvent::Reply { reply, .. } => parse_cal_status(&reply).expect("CAL STATUS"),
+            other => panic!("expected CAL STATUS reply, got {other:?}"),
+        };
+        assert_eq!(cal.bytes, 36);
+        assert_eq!(cal.crc32, crc32(&replacement));
+
+        // Read the restored image back through CAL READ.
+        worker.send_cadm(CadmRequest::Read(Command::CalRead {
+            offset: 0,
+            length: 36,
+        }));
+        let chunk = match wait_for_cadm_event(&worker, deadline) {
+            CadmEvent::Reply { reply, .. } => parse_cal_read(&reply).expect("CAL READ"),
+            other => panic!("expected CAL READ reply, got {other:?}"),
+        };
+        assert_eq!(assemble_backup(&[chunk]).expect("reassembled"), replacement);
+
+        // Confirmed CAL START enters calibration; staging then reports busy.
+        worker.send_cadm(CadmRequest::Confirmed(Command::CalStart));
+        match wait_for_cadm_event(&worker, deadline) {
+            CadmEvent::Reply { reply, .. } => assert_eq!(reply.command, Command::CalStart),
+            other => panic!("expected CAL START reply, got {other:?}"),
+        }
+        worker.send_cadm(CadmRequest::Confirmed(Command::CalStageBegin {
+            total_bytes: 36,
+            crc32: crc32(&replacement),
+        }));
+        match wait_for_cadm_event(&worker, deadline) {
+            CadmEvent::DeviceError { error, .. } => assert_eq!(error.code, error_codes::BUSY),
+            other => panic!("expected busy device error, got {other:?}"),
+        }
+
+        // Disconnect cancels the flow and rejects further CADM requests.
+        worker.close();
+        match wait_for_simulated_event(&worker, deadline, |event| {
+            matches!(event, SerialEvent::Closed { .. })
+        }) {
+            SerialEvent::Closed { reason } => assert!(reason.is_none()),
+            _ => unreachable!("predicate selected a closed event"),
+        }
+        worker.send_cadm(CadmRequest::Read(Command::Ping));
+        match wait_for_cadm_event(&worker, deadline) {
+            CadmEvent::Rejected { command, reason } => {
+                assert_eq!(command, Command::Ping);
+                assert!(reason.contains("not connected"), "{reason}");
+            }
+            other => panic!("expected not-connected rejection, got {other:?}"),
+        }
     }
 }

@@ -10,9 +10,12 @@ use eframe::egui::{self, Color32, RichText};
 use egui_plot::{Corner, Legend, Line, Plot, PlotPoints};
 
 use crate::recorder::Recorder;
-use crate::serial_worker::{DEFAULT_BAUD, SerialEvent, SerialPortSummary, SerialWorker};
+use crate::serial_worker::{
+    CadmEvent, CadmRequest, DEFAULT_BAUD, SerialEvent, SerialPortSummary, SerialWorker,
+};
 
 const MAX_LOG_LINES: usize = 200;
+const MAX_CADM_EVENTS: usize = 512;
 const MAX_POINTS_PER_SERIES: usize = 20_000;
 const RATE_WINDOW: Duration = Duration::from_secs(1);
 const DEBUG_HINT_DELAY: f32 = 2.5;
@@ -175,6 +178,7 @@ pub struct SerialPanel {
     led_messages: VecDeque<LedMessage>,
     latest_led_live: Option<([Rgb; NUM_LEDS], Instant)>,
     connection_generation: u64,
+    cadm_events: VecDeque<CadmEvent>,
 }
 
 impl SerialPanel {
@@ -222,11 +226,16 @@ impl SerialPanel {
             led_messages: VecDeque::new(),
             latest_led_live: None,
             connection_generation: 0,
+            cadm_events: VecDeque::new(),
         }
     }
 
     pub fn is_connected(&self) -> bool {
         self.connected.is_some()
+    }
+
+    pub fn connected_port_label(&self) -> Option<String> {
+        self.connected.as_ref().map(SerialPortSummary::display_name)
     }
 
     pub fn is_simulated(&self) -> bool {
@@ -239,6 +248,18 @@ impl SerialPanel {
 
     pub fn send_command(&self, command: impl Into<String>) {
         self.worker.send_command(command);
+    }
+
+    /// Queues one `CADM v1` request for the serial worker. Mutating commands
+    /// must be wrapped in [`CadmRequest::Confirmed`] only after the calibration
+    /// panel has obtained explicit user confirmation.
+    pub fn send_cadm(&self, request: CadmRequest) {
+        self.worker.send_cadm(request);
+    }
+
+    /// Drains typed `CADM v1` outcomes accumulated since the last tick.
+    pub fn drain_cadm_events(&mut self) -> Vec<CadmEvent> {
+        self.cadm_events.drain(..).collect()
     }
 
     pub fn drain_led_messages(&mut self) -> Vec<LedMessage> {
@@ -370,6 +391,7 @@ impl SerialPanel {
                 self.debug_stream_ack = None;
                 self.latest_led_live = None;
                 self.led_messages.clear();
+                self.cadm_events.clear();
                 if self.replay.is_none() {
                     match reason {
                         Some(reason) => {
@@ -401,6 +423,12 @@ impl SerialPanel {
                 };
                 self.ingest_line(time_s, &raw, &event, true);
             }
+            SerialEvent::Cadm(event) => {
+                if self.cadm_events.len() >= MAX_CADM_EVENTS {
+                    self.cadm_events.pop_front();
+                }
+                self.cadm_events.push_back(event);
+            }
             SerialEvent::Error(message) => {
                 self.is_scanning = false;
                 if self.connected.is_none() && self.replay.is_none() {
@@ -428,6 +456,7 @@ impl SerialPanel {
         self.last_sample_time = 0.0;
         self.led_messages.clear();
         self.latest_led_live = None;
+        self.cadm_events.clear();
     }
 
     fn ingest_line(&mut self, time_s: f64, raw: &str, event: &LogEvent, live: bool) {
