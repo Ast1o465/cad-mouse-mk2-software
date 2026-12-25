@@ -11,13 +11,11 @@ use cad_mouse_core::led::{
 };
 use cad_mouse_core::log::{LineSplitter, LogEvent, parse_log_line};
 use cad_mouse_core::proto::{
-    Command, MessageKind, ProtocolError,
-    decode_line, encode_error, encode_ok, error_codes,
+    Command, MessageKind, ProtocolError, decode_line, encode_error, encode_ok, error_codes,
 };
 use cad_mouse_core::proto_calibration::crc32;
 use cad_mouse_core::proto_client::{
-    ClientError, DeviceError, LineOutcome, OutgoingRequest, PendingRequest, ProtocolClient,
-    REPLY_TIMEOUT_MS, Reply,
+    ClientError, DeviceError, LineOutcome, OutgoingRequest, PendingRequest, ProtocolClient, Reply,
 };
 use eframe::egui;
 use serialport::{SerialPort, SerialPortInfo, SerialPortType};
@@ -1787,6 +1785,7 @@ fn simulated_state_lines(t: f32) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cad_mouse_core::proto_client::REPLY_TIMEOUT_MS;
 
     #[test]
     fn simulated_lines_parse_as_expected_events() {

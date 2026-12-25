@@ -1,4 +1,5 @@
 mod app;
+mod calibration_view;
 mod cli;
 mod hid_worker;
 mod led_view;
