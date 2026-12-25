@@ -232,8 +232,13 @@ pub fn format_sidecar(crc: u32) -> String {
 /// Strictly parses the sidecar body. Only `CRC32 <8 uppercase hex>` with an
 /// optional trailing newline (LF or CRLF) is accepted.
 pub fn parse_sidecar(text: &str) -> Result<u32, &'static str> {
-    let line = text.strip_suffix('\n').unwrap_or(text);
-    let line = line.strip_suffix('\r').unwrap_or(line);
+    let line = if let Some(stripped) = text.strip_suffix("\r\n") {
+        stripped
+    } else if let Some(stripped) = text.strip_suffix('\n') {
+        stripped
+    } else {
+        text
+    };
     let Some(hex) = line.strip_prefix("CRC32 ") else {
         return Err("missing 'CRC32 ' prefix");
     };
@@ -825,6 +830,49 @@ impl CalibrationPanel {
         self.last_error = Some(message.into());
     }
 
+    fn has_capability(&self, capability: &str) -> bool {
+        self.info
+            .as_ref()
+            .is_some_and(|info| info.caps.iter().any(|cap| cap == capability))
+    }
+
+    fn supports_backup(&self) -> bool {
+        self.has_capability("cal_status") && self.has_capability("cal_read")
+    }
+
+    fn supports_restore_preview(&self) -> bool {
+        self.has_capability("cal_status")
+    }
+
+    fn supports_restore(&self) -> bool {
+        self.supports_restore_preview() && self.has_capability("cal_stage")
+    }
+
+    fn supports_cal_start(&self) -> bool {
+        self.has_capability("cal_start")
+    }
+
+    fn capability_requirement_text(&self, workflow: &str, required: &[&str]) -> Option<String> {
+        if self.info.is_none() {
+            return Some(format!(
+                "{workflow} is disabled until INFO reports the device capabilities."
+            ));
+        }
+        let missing: Vec<&str> = required
+            .iter()
+            .copied()
+            .filter(|capability| !self.has_capability(capability))
+            .collect();
+        if missing.is_empty() {
+            None
+        } else {
+            Some(format!(
+                "{workflow} is not supported by this device: INFO caps is missing {}.",
+                missing.join(", ")
+            ))
+        }
+    }
+
     fn start_refresh(&mut self, serial: &mut SerialPanel, preserve_message: bool) -> bool {
         if !self.connected || self.op.is_some() {
             return false;
@@ -859,6 +907,13 @@ impl CalibrationPanel {
         if !self.connected {
             self.last_error =
                 Some("Connect to the device before backing up its calibration.".to_owned());
+            return;
+        }
+        if let Some(reason) =
+            self.capability_requirement_text("Calibration backup", &["cal_status", "cal_read"])
+        {
+            self.last_error = Some(reason);
+            self.status_message = "Backup not started.".to_owned();
             return;
         }
         let path_text = self.backup_path.trim();
@@ -902,6 +957,11 @@ impl CalibrationPanel {
             );
             return;
         }
+        if let Some(reason) = self.capability_requirement_text("Restore preview", &["cal_status"]) {
+            self.last_error = Some(reason);
+            self.status_message = "Restore preview not started.".to_owned();
+            return;
+        }
         let path_text = self.restore_path.trim();
         if path_text.is_empty() {
             self.last_error = Some("Enter a calibration backup file path first.".to_owned());
@@ -936,6 +996,12 @@ impl CalibrationPanel {
         }
         if !self.connected {
             self.last_error = Some("Serial port is not connected; nothing was written.".to_owned());
+            return;
+        }
+        if let Some(reason) =
+            self.capability_requirement_text("Calibration restore", &["cal_status", "cal_stage"])
+        {
+            self.last_error = Some(reason);
             return;
         }
         let Some(state) = self.preview.take() else {
@@ -979,6 +1045,11 @@ impl CalibrationPanel {
         if !self.connected {
             self.last_error =
                 Some("Serial port is not connected; CAL START was not sent.".to_owned());
+            return;
+        }
+        if let Some(reason) = self.capability_requirement_text("Fresh calibration", &["cal_start"])
+        {
+            self.last_error = Some(reason);
             return;
         }
         self.last_error = None;
@@ -1897,6 +1968,7 @@ impl CalibrationPanel {
         ui.label(
             "Downloads /calibration.bin using read-only CAL STATUS + CAL READ, verifies the reassembled CRC-32 against CAL STATUS, then writes the image and a .crc32 sidecar.",
         );
+        let supported = self.supports_backup();
         ui.horizontal(|ui| {
             ui.label("Backup file:");
             ui.add_enabled(
@@ -1907,7 +1979,7 @@ impl CalibrationPanel {
             );
             if ui
                 .add_enabled(
-                    self.connected && idle,
+                    self.connected && idle && supported,
                     egui::Button::new("Backup calibration"),
                 )
                 .clicked()
@@ -1915,6 +1987,12 @@ impl CalibrationPanel {
                 actions.backup = true;
             }
         });
+        if self.connected
+            && let Some(reason) =
+                self.capability_requirement_text("Calibration backup", &["cal_status", "cal_read"])
+        {
+            ui.colored_label(COLOR_WARN, reason);
+        }
         ui.label(
             "The sidecar path is the image path plus .crc32 (for example calibration.bin.crc32) and contains 'CRC32 <8 uppercase hex>\\n'. Existing files are never overwritten.",
         );
@@ -1937,6 +2015,7 @@ impl CalibrationPanel {
         ui.label(
             "Validates the backup image, its size and its .crc32 sidecar locally, compares it with a fresh device CAL STATUS (and shows a byte diff when the current bytes are cached), then requires an explicit confirmation dialog. The device calibration identity is re-checked after confirmation before any mutating command is sent.",
         );
+        let preview_supported = self.supports_restore_preview();
         ui.horizontal(|ui| {
             ui.label("Restore file:");
             ui.add_enabled(
@@ -1947,7 +2026,7 @@ impl CalibrationPanel {
             );
             if ui
                 .add_enabled(
-                    self.connected && idle,
+                    self.connected && idle && preview_supported,
                     egui::Button::new("Validate & preview"),
                 )
                 .clicked()
@@ -1959,12 +2038,18 @@ impl CalibrationPanel {
             ui.label(
                 "Connect to the device to compare the restore file with CAL STATUS. Local validation requires the image and its matching .crc32 sidecar.",
             );
+        } else if self.preview.is_none()
+            && let Some(reason) =
+                self.capability_requirement_text("Restore preview", &["cal_status"])
+        {
+            ui.colored_label(COLOR_WARN, reason);
         }
 
         if let Some(state) = &self.preview {
             let preview = &state.preview;
             let file = &state.file;
-            let can_restore = self.connected && idle && !preview.identical();
+            let restore_supported = self.supports_restore();
+            let can_restore = self.connected && idle && restore_supported && !preview.identical();
             egui::Frame::group(ui.style()).show(ui, |ui| {
                 ui.label(RichText::new("Restore preview").strong());
                 ui.monospace(format!(
@@ -2034,6 +2119,12 @@ impl CalibrationPanel {
                     {
                         actions.review_restore = true;
                     }
+                    if let Some(reason) = self.capability_requirement_text(
+                        "Calibration restore",
+                        &["cal_status", "cal_stage"],
+                    ) {
+                        ui.colored_label(COLOR_WARN, reason);
+                    }
                 }
             });
         }
@@ -2046,18 +2137,22 @@ impl CalibrationPanel {
         );
         if ui
             .add_enabled(
-                self.connected && idle,
+                self.connected && idle && self.supports_cal_start(),
                 egui::Button::new("Start fresh calibration..."),
             )
             .clicked()
         {
             actions.open_cal_start = true;
         }
-        if self
-            .status
-            .as_ref()
-            .is_some_and(|status| status.state.contains("CALIBRAT"))
+        if self.connected
+            && let Some(reason) =
+                self.capability_requirement_text("Fresh calibration", &["cal_start"])
         {
+            ui.colored_label(COLOR_WARN, reason);
+        }
+        if self.status.as_ref().is_some_and(|status| {
+            status.state == "CALIBRATE_COLLECT" || status.state == "CALIBRATE_COMPUTE"
+        }) {
             ui.colored_label(
                 COLOR_WARN,
                 format!(
@@ -2065,7 +2160,7 @@ impl CalibrationPanel {
                     self.status
                         .as_ref()
                         .map(|status| status.state.as_str())
-                        .unwrap_or("CALIBRATING")
+                        .unwrap_or("CALIBRATE_COLLECT")
                 ),
             );
         }
@@ -2218,6 +2313,8 @@ impl CalibrationPanel {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU64, Ordering};
+    use std::thread;
+    use std::time::{Duration, Instant};
 
     static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -2260,6 +2357,7 @@ mod tests {
         assert_eq!(parse_sidecar(&text), Ok(0xDEADBEEF));
         assert_eq!(parse_sidecar("CRC32 DEADBEEF"), Ok(0xDEADBEEF));
         assert_eq!(parse_sidecar("CRC32 DEADBEEF\r\n"), Ok(0xDEADBEEF));
+        assert!(parse_sidecar("CRC32 DEADBEEF\r").is_err());
         assert!(parse_sidecar("CRC32 deadbeef\n").is_err());
         assert!(parse_sidecar("deadbeef\n").is_err());
         assert!(parse_sidecar("CRC32 DEADBEE\n").is_err());
@@ -2517,5 +2615,319 @@ mod tests {
             }
             Terminal::Reply(_) => panic!("mismatched reply command must not be accepted"),
         }
+    }
+
+    #[test]
+    fn capability_requirements_disable_unsupported_workflows() {
+        let panel = CalibrationPanel::new();
+        assert!(!panel.supports_backup());
+        assert!(!panel.supports_restore_preview());
+        assert!(!panel.supports_restore());
+        assert!(!panel.supports_cal_start());
+        let reason = panel
+            .capability_requirement_text("Restore preview", &["cal_status"])
+            .expect("missing INFO disables workflows");
+        assert!(reason.contains("until INFO"));
+
+        let mut panel = CalibrationPanel::new();
+        panel.info = Some(InfoReply {
+            proto: 1,
+            fw: "test".to_owned(),
+            board: "rp2040".to_owned(),
+            caps: vec!["cal_status".to_owned(), "cal_read".to_owned()],
+        });
+        assert!(panel.supports_backup());
+        assert!(panel.supports_restore_preview());
+        assert!(!panel.supports_restore());
+        assert!(!panel.supports_cal_start());
+        assert!(
+            panel
+                .capability_requirement_text("Backup", &["cal_status", "cal_read"])
+                .is_none()
+        );
+        let reason = panel
+            .capability_requirement_text("Calibration restore", &["cal_status", "cal_stage"])
+            .expect("missing cal_stage disables restore");
+        assert!(reason.contains("cal_stage"));
+        let reason = panel
+            .capability_requirement_text("Fresh calibration", &["cal_start"])
+            .expect("missing cal_start disables CAL START");
+        assert!(reason.contains("cal_start"));
+    }
+
+    fn pump_until(
+        serial: &mut SerialPanel,
+        panel: &mut CalibrationPanel,
+        done: impl Fn(&CalibrationPanel) -> bool,
+    ) {
+        for _ in 0..5_000 {
+            serial.tick(Instant::now());
+            panel.tick(serial);
+            if done(panel) {
+                return;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        panic!(
+            "timed out waiting for simulated CADM operation (connected={}, op_active={}, status={:?}, error={:?})",
+            panel.connected,
+            panel.op.is_some(),
+            panel.status_message,
+            panel.last_error
+        );
+    }
+
+    fn pump_idle(serial: &mut SerialPanel, panel: &mut CalibrationPanel) {
+        pump_until(serial, panel, |panel| panel.connected && panel.op.is_none());
+    }
+
+    #[test]
+    fn confirmed_restore_rechecks_identity_before_any_mutating_command() {
+        let previewed_device = sample_image(36);
+        let restore_image = sample_image(20);
+        let changed_device = sample_image(35);
+        let plan = build_restore_plan(&restore_image).expect("restore plan");
+        let op = RestoreOp {
+            image: restore_image,
+            preview_identity: CalibrationIdentity::from_bytes(&previewed_device),
+            plan,
+            phase: RestorePhase::RecheckStatus,
+            after_error: None,
+            cancel_requested: false,
+        };
+        let mut panel = CalibrationPanel::new();
+        panel.connected = true;
+        panel.op = Some(Operation::Restore(op));
+
+        let mut fields = std::collections::BTreeMap::new();
+        fields.insert("present".to_owned(), "1".to_owned());
+        fields.insert("bytes".to_owned(), changed_device.len().to_string());
+        fields.insert(
+            "crc32".to_owned(),
+            format!("{:08X}", crc32(&changed_device)),
+        );
+        let event = CadmEvent::Reply {
+            reply: Reply {
+                seq: 1,
+                command: Command::CalStatus,
+                fields,
+            },
+            elapsed_ms: 2,
+        };
+        let _ctx = egui::Context::default();
+        let mut serial = SerialPanel::new(&_ctx, true);
+        let Some(Operation::Restore(op)) = panel.op.take() else {
+            panic!("restore operation missing");
+        };
+        panel.handle_restore(&mut serial, op, event);
+
+        assert!(
+            panel.op.is_none(),
+            "identity mismatch must end the operation"
+        );
+        assert!(panel.cal_status.is_some());
+        let error = panel
+            .last_error
+            .as_deref()
+            .expect("identity mismatch error");
+        assert!(error.contains("changed since preview"), "{error}");
+        assert!(error.contains("nothing was written"), "{error}");
+    }
+
+    #[test]
+    fn simulated_device_backup_preview_restore_cancel_and_cal_start_flow() {
+        let dir = temp_dir("sim_flow");
+        let _ctx = egui::Context::default();
+        let mut serial = SerialPanel::new(&_ctx, true);
+        let mut panel = CalibrationPanel::new();
+
+        // Connecting only runs the read-only INFO -> STATUS -> CAL STATUS refresh.
+        pump_until(&mut serial, &mut panel, |panel| {
+            panel.connected
+                && panel.info.is_some()
+                && panel.status.is_some()
+                && panel.cal_status.is_some()
+                && panel.op.is_none()
+        });
+        assert!(panel.simulated);
+        assert!(panel.last_error.is_none(), "{:?}", panel.last_error);
+        assert!(
+            panel
+                .info
+                .as_ref()
+                .expect("INFO")
+                .caps
+                .iter()
+                .any(|cap| cap == "cal_stage")
+        );
+        assert!(panel.supports_backup());
+        assert!(panel.supports_restore());
+        assert!(panel.supports_cal_start());
+        assert!(
+            panel.cached_current.is_none(),
+            "connect must not read calibration data"
+        );
+        let cal_status = panel.cal_status.as_ref().expect("CAL STATUS");
+        assert!(cal_status.present);
+        assert_eq!(cal_status.bytes, 36);
+        let cal_status_crc = cal_status.crc32;
+
+        // Verified backup: CAL STATUS -> CAL READ -> assemble -> image + sidecar.
+        let first_path = dir.join("device_backup.bin");
+        panel.backup_path = first_path.display().to_string();
+        panel.start_backup(&mut serial);
+        pump_idle(&mut serial, &mut panel);
+        assert!(panel.last_error.is_none(), "{:?}", panel.last_error);
+        assert!(panel.status_message.contains("Backup verified and saved"));
+        let first = load_backup(&first_path).expect("backup round-trip");
+        assert_eq!(first.bytes.len(), 36);
+        assert_eq!(first.crc32, cal_status_crc);
+        assert_eq!(
+            panel.cached_current.as_deref(),
+            Some(first.bytes.as_slice())
+        );
+        assert_eq!(
+            panel
+                .last_backup
+                .as_ref()
+                .map(|saved| saved.image_path.clone()),
+            Some(first_path.clone())
+        );
+
+        // A tampered image whose bytes no longer match its sidecar is rejected
+        // locally, before any CADM command is sent.
+        let mut tampered = first.bytes.clone();
+        tampered[0] ^= 0x55;
+        fs::write(&first_path, &tampered).expect("write tampered backup");
+        panel.restore_path = first_path.display().to_string();
+        panel.start_preview_restore(&mut serial);
+        assert!(
+            panel.op.is_none(),
+            "tampered file must be rejected before CADM I/O"
+        );
+        assert!(panel.preview.is_none());
+        assert!(
+            panel
+                .last_error
+                .as_deref()
+                .is_some_and(|error| error.contains("does not match")),
+            "{:?}",
+            panel.last_error
+        );
+        assert_eq!(
+            panel.cal_status.as_ref().expect("status").crc32,
+            first.crc32
+        );
+
+        // Build a valid, multi-chunk alternate backup and preview it against the
+        // simulated device; cached current bytes enable the byte-level diff.
+        let mut alternate = first.bytes.clone();
+        for (index, byte) in alternate.iter_mut().enumerate() {
+            *byte ^= (index as u8).wrapping_mul(3).wrapping_add(1);
+        }
+        alternate.extend((0..140).map(|index| ((index * 5) % 256) as u8));
+        assert!(alternate.len() > 64);
+        let alternate_path = dir.join("alternate.bin");
+        let saved_alternate = save_backup(&alternate_path, &alternate).expect("save alternate");
+        panel.restore_path = alternate_path.display().to_string();
+        panel.start_preview_restore(&mut serial);
+        pump_idle(&mut serial, &mut panel);
+        assert!(panel.last_error.is_none(), "{:?}", panel.last_error);
+        let preview = panel.preview.as_ref().expect("restore preview");
+        assert_eq!(
+            preview.preview.device,
+            CalibrationIdentity::from_bytes(&first.bytes)
+        );
+        assert_eq!(preview.preview.file_bytes as usize, alternate.len());
+        assert_eq!(preview.preview.file_crc32, saved_alternate.crc32);
+        assert_eq!(
+            preview.preview.size_delta,
+            alternate.len() as i64 - first.bytes.len() as i64
+        );
+        assert!(!preview.preview.crc_equal);
+        assert!(!preview.preview.identical());
+        assert!(preview.preview.byte_diff.is_some());
+
+        // Confirmed restore, then cancel while a WRITE chunk is in flight: the
+        // host sends CAL STAGE ABORT and the simulated calibration stays intact.
+        panel.start_confirmed_restore(&mut serial);
+        let mut cancelled_during_write = false;
+        for _ in 0..5_000 {
+            serial.tick(Instant::now());
+            panel.tick(&mut serial);
+            if matches!(
+                panel.op,
+                Some(Operation::Restore(ref op))
+                    if matches!(op.phase, RestorePhase::Write { .. })
+            ) {
+                panel.request_cancel();
+                cancelled_during_write = true;
+                break;
+            }
+            if panel.op.is_none() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(
+            cancelled_during_write,
+            "restore should still be in a WRITE phase when cancelled: {:?}",
+            panel.status_message
+        );
+        pump_idle(&mut serial, &mut panel);
+        assert!(panel.last_error.is_none(), "{:?}", panel.last_error);
+        assert!(panel.status_message.contains("cancelled"));
+        assert_eq!(
+            panel.cal_status.as_ref().expect("status").crc32,
+            first.crc32
+        );
+        assert_eq!(
+            panel.cached_current.as_deref(),
+            Some(first.bytes.as_slice())
+        );
+        assert!(panel.preview.is_none());
+
+        // Preview again, confirm, and complete BEGIN -> WRITEs -> COMMIT.
+        panel.start_preview_restore(&mut serial);
+        pump_idle(&mut serial, &mut panel);
+        assert!(panel.preview.is_some());
+        panel.start_confirmed_restore(&mut serial);
+        pump_idle(&mut serial, &mut panel);
+        assert!(panel.last_error.is_none(), "{:?}", panel.last_error);
+        assert!(
+            panel.status_message.contains("Restore committed"),
+            "{:?}",
+            panel.status_message
+        );
+        let restored_status = panel.cal_status.as_ref().expect("status");
+        assert_eq!(restored_status.bytes as usize, alternate.len());
+        assert_eq!(restored_status.crc32, saved_alternate.crc32);
+        assert_eq!(panel.cached_current.as_deref(), Some(alternate.as_slice()));
+        assert!(panel.preview.is_none());
+
+        // Read the simulated device back to prove the committed bytes persisted.
+        let verify_path = dir.join("after_restore.bin");
+        panel.backup_path = verify_path.display().to_string();
+        panel.start_backup(&mut serial);
+        pump_idle(&mut serial, &mut panel);
+        assert!(panel.last_error.is_none(), "{:?}", panel.last_error);
+        let verified = load_backup(&verify_path).expect("restored backup");
+        assert_eq!(verified.bytes, alternate);
+        assert_eq!(verified.crc32, saved_alternate.crc32);
+
+        // CAL START is sent only as a confirmed request; a second request while
+        // the simulated device is calibrating reports the busy error clearly.
+        panel.start_confirmed_cal_start(&mut serial);
+        pump_idle(&mut serial, &mut panel);
+        assert!(panel.last_error.is_none(), "{:?}", panel.last_error);
+        assert!(panel.status_message.contains("CAL START accepted"));
+        panel.start_confirmed_cal_start(&mut serial);
+        pump_idle(&mut serial, &mut panel);
+        let error = panel.last_error.as_deref().expect("busy error");
+        assert!(error.contains("CAL START was not accepted"), "{error}");
+        assert!(error.contains("busy"), "{error}");
+
+        drop(serial);
+        let _ = fs::remove_dir_all(&dir);
     }
 }
