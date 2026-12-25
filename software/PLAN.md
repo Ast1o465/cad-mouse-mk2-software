@@ -476,8 +476,13 @@ handler exists yet.
    hardware session after the Phase 1 firmware handler exists (query status,
    verified backup, confirmed restore, abort/tamper leaves calibration intact).
 5. **Release** — bump to `0.4.0`, update `PROTOCOL.md`/README/PLAN status, tag
-   `v0.4.0` and publish. *(Host release; firmware handler and hardware
-   acceptance remain pending and are not claimed by this release.)*
+   `v0.4.0` and publish. *(Done 2026-12-25: workspace bumped to `0.4.0`, docs
+   updated, annotated tag `v0.4.0` pushed on commit `10e6f6f`; release workflow
+   run `51787491827` succeeded and published
+   <https://github.com/Ast1o465/cad-mouse-mk2-software/releases/tag/v0.4.0>
+   with Windows/Linux binaries and RP2040/RP2350 UF2 assets. Host release only:
+   the CADM firmware handler and hardware acceptance remain pending and are not
+   claimed by this release.)*
 
 ### Phase 3 — Milestone 5: host profiles, then validated firmware config
 
@@ -511,7 +516,8 @@ confirmation before copying, and never auto-flash on startup/connect. Release
 
 1. Phase 0 and `v0.3.0` are complete; Phase 2 steps 1–3 (serial worker router,
    simulated CADM device, Device & Calibration tab) and automated simulator tests
-   are complete and committed, and the host release is `v0.4.0`.
+   are complete and committed, and the host release `v0.4.0` is published
+   (<https://github.com/Ast1o465/cad-mouse-mk2-software/releases/tag/v0.4.0>).
 2. With explicit user consent: run the interactive GUI acceptance with
    `--simulate-serial` (status, backup, tampered-file refusal, preview/diff,
    confirmed restore, cancel/`ABORT`, `CAL START`) and, separately, implement and
