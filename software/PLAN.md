@@ -529,9 +529,13 @@ exists yet.
    <https://github.com/Ast1o465/cad-mouse-mk2-software/releases/tag/v0.4.0>
    with Windows/Linux binaries and RP2040/RP2350 UF2 assets. Host release only:
    the CADM firmware handler and hardware acceptance remain pending and are not
-   claimed by this release.)* *Follow-up: `v0.4.1` patch release with the
-   stale-refresh-status fix `ab11a4e` and the recorded GUI simulator acceptance
-   (2026-12-25); no firmware changes.*
+   claimed by this release.)* *Follow-up: `v0.4.1` patch release published
+   2026-12-25 with the stale-refresh-status fix `ab11a4e` and the recorded GUI
+   simulator acceptance on commit `585db17`; release workflow run `51793878335`
+   succeeded and published
+   <https://github.com/Ast1o465/cad-mouse-mk2-software/releases/tag/v0.4.1>
+   with Windows/Linux binaries and RP2040/RP2350 UF2 assets. No firmware
+   changes.*
 
 ### Phase 3 — Milestone 5: host profiles, then validated firmware config
 
