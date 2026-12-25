@@ -7,9 +7,13 @@ application for the CAD Mouse MK2.
 > graphs, window statistics, CSV recording/replay), the **LED Lighting Studio**
 > (per-LED and per-action backlight control with live ring preview) and
 > **Milestone 3 — 3D pose view & session analysis** are implemented.
-> Milestone 4's `CADM v1` device protocol design and host-side model are in
-> [`PROTOCOL.md`](./PROTOCOL.md) (firmware handler pending).
-> Later milestones are planned in [`PLAN.md`](./PLAN.md).
+> The host side of the `CADM v1` device protocol is implemented as well: core
+> framing/client/calibration helpers, serial worker router, simulated CADM device
+> and the **Device & Calibration** tab with verified backup and confirmation-gated
+> restore / fresh calibration. The protocol is specified in
+> [`PROTOCOL.md`](./PROTOCOL.md). The `CADM v1` firmware handler is **not**
+> implemented yet; it is planned for a separate development build. Later
+> milestones are planned in [`PLAN.md`](./PLAN.md).
 
 ## Workspace layout
 
@@ -108,6 +112,50 @@ The **Serial & Graphs** tab:
 - shows a clear hint when connected but no sample lines arrive (for example if the
   board still runs an older firmware without the `DBG ON/OFF` runtime stream; all
   compile-time `DEBUG_*` switches in `firmware/include/config.h` remain `0`).
+
+The **Device & Calibration** tab (`CADM v1` host workflows):
+
+- **Automatic read-only status:** on every new serial connection the app runs only
+  `INFO` → `STATUS` → `CAL STATUS` (never a mutating command and never a
+  calibration data read) and shows firmware, board, capabilities, state,
+  calibration load, sensor health, stream flags, calibration presence/size/CRC-32
+  and optional last-run calibration statistics. *Refresh device status* repeats the
+  same read-only sequence. If the firmware has no `CADM` handler yet, the `INFO`
+  query times out with an explanation and nothing is changed.
+- **Capability gating:** workflows are enabled only when `INFO caps` advertises
+  the needed tokens: backup needs `cal_status` + `cal_read`; restore preview needs
+  `cal_status`; confirmed restore also needs `cal_stage`; fresh calibration needs
+  `cal_start`. Otherwise the controls are disabled with the missing tokens listed.
+- **Verified backup:** *Backup calibration* reads the calibration in sequential
+  `CAL READ` chunks, reassembles and verifies byte count/CRC-32 against
+  `CAL STATUS`, then saves the image and a strict sidecar
+  (`<image path>.crc32` containing `CRC32 <8 uppercase hex>\n`). Existing files are
+  never overwritten, and nothing is written when cancelled or when verification
+  fails.
+- **Restore preview:** *Validate & preview* checks the backup path, image size
+  (`1..=4096` bytes), matching `.crc32` sidecar and image CRC-32 locally before
+  contacting the device. It then compares the file with a fresh `CAL STATUS`
+  (presence, byte count, size delta, CRC-32 equality and a byte-level diff when
+  the current bytes are cached from a backup). Tampered, missing-sidecar or
+  oversized files are rejected with no device command; an identical file disables
+  restore.
+- **Confirmed restore:** *Review & confirm restore...* opens a dialog with an
+  explicit confirmation checkbox. After confirmation the host re-reads
+  `CAL STATUS`; if the device calibration identity changed since the preview,
+  nothing is written and a fresh preview is required. Otherwise it sends
+  `CAL STAGE BEGIN`, sequential `CAL STAGE WRITE` chunks and `CAL STAGE COMMIT`
+  exclusively as confirmed CADM requests. Cancel before writing sends no
+  mutation; cancel or error after staging has begun sends `CAL STAGE ABORT`. A
+  successful commit refreshes status. If the port disconnects mid-stage, or
+  `ABORT` itself fails, a warning notes that the staging file may remain until the
+  firmware's 30 s idle timeout or a device reset.
+- **Fresh calibration:** *Start fresh calibration...* opens its own confirmation
+  dialog; on confirm it sends `CAL START` as a confirmed request and refreshes
+  status. A busy or rejected device reply is reported without claiming success.
+- All operations are serialized (one active operation at a time) and driven by
+  typed `CadmEvent` outcomes; device frame errors and invalid/unexpected frames
+  are diagnostic and non-terminal. Connecting, starting the app and refreshing
+  status never mutate calibration data.
 
 The **LED Lighting** tab (**LED Lighting Studio**):
 
@@ -271,6 +319,15 @@ firmware, and `LED WATCH ON` starts a simulated 20 Hz `LED LIVE` pixel feed (wit
 previews, wake/sleep fades and power state), so the live ring, per-LED edits and
 action previews can be exercised offline.
 
+The simulated serial port also contains a simulated **`CADM v1` device**
+(`INFO` advertises `fw=0.4.0-dev` and all v1 capabilities, with a synthetic
+36-byte calibration image). It answers `PING`/`INFO`/`STATUS`/`CAL STATUS`/
+`CAL READ`, emulates staged `CAL STAGE BEGIN/WRITE/COMMIT/ABORT` restores
+(failed/tampered/aborted stages leave the current calibration intact), and handles
+`CAL START` (accepted once, then `busy` until the port is reopened). This lets the
+**Device & Calibration** tab's status, backup, tamper refusal, preview/diff,
+confirmation, cancel/`ABORT` and restore flows be exercised without hardware.
+
 ## Firmware runtime debug stream
 
 The development firmware in `firmware/` has `DEBUG_STREAM_ENABLE 1` in
@@ -295,10 +352,10 @@ this on the mouse, build with PlatformIO (`pio run -e RP2040` or `-e RP2350`) an
 flash the resulting `.uf2` only with explicit consent;
 `firmware/Stable_Firmware_RP2040/` is untouched.
 
-## Device protocol `CADM v1` (design, host model only)
+## Device protocol `CADM v1` (host + GUI implemented, firmware handler pending)
 
-The planned versioned protocol for calibration and status operations is specified
-in [`PROTOCOL.md`](./PROTOCOL.md). In short:
+The versioned protocol for calibration and status operations is specified in
+[`PROTOCOL.md`](./PROTOCOL.md). In short:
 
 - ASCII lines `CADM v1 <seq> <body> *<CRC16>` (CRC-16/CCITT-FALSE) with
   `OK <COMMAND> key=value...` or `ERR <error_code> [detail]` replies; requests and
@@ -318,10 +375,28 @@ in [`PROTOCOL.md`](./PROTOCOL.md). In short:
   backup/restore tests. `Command::is_mutating()` / `ProtocolClient::begin` mark
   and reject mutating commands unless the explicit `begin_confirmed` path is
   used after user confirmation.
+- The serial worker's `CadmRouter` routes `CADM ` lines through `ProtocolClient`,
+  keeps one TX queue for debug keepalive, `LED` and `CADM` writes, surfaces typed
+  `CadmEvent` outcomes to the UI and only sends read-only commands via
+  `CadmRequest::Read` and user-confirmed mutations via `CadmRequest::Confirmed`.
+  Debug log lines and `LED ...` handling are unchanged. A simulated `CADM v1`
+  device is part of the simulated serial port.
+- The **Device & Calibration** tab consumes these pieces: automatic read-only
+  status refresh on connect, `INFO caps` gating, verified backup with a
+  `<image>.crc32` sidecar, local validation and preview/diff, explicit checkbox
+  confirmation, post-confirm `CAL STATUS` identity re-check, staged restore with
+  cancel/`ABORT` and disconnect warnings, and confirmed `CAL START`. See
+  [`PROTOCOL.md`](./PROTOCOL.md#host-integration-implemented) for the exact flow
+  and sidecar format.
 - **No `CADM` firmware handler exists yet** (firmware work starts on a separate
-  development build and is flashed only with explicit consent), and the GUI/serial
-  worker does not send `CADM` commands yet. Existing `DBG ...` / `LED ...` behavior
-  is unchanged.
+  development build and is flashed only with explicit consent). Until such a
+  firmware is flashed, a real board running the current firmware will not answer
+  `CADM` queries; the tab reports the read timeout and changes nothing. Existing
+  `DBG ...` / `LED ...` behavior is unchanged.
+- Workspace tests: 110 (72 core + 38 studio), all runnable without hardware;
+  studio coverage includes an end-to-end simulated-serial calibration state-machine
+  test. Interactive GUI and hardware acceptance sessions are still pending user
+  consent.
 
 Other useful commands:
 
@@ -347,7 +422,10 @@ cargo clippy --workspace --all-targets
 - Any future calibration, configuration or firmware-update feature must be explicit,
   versioned and confirmed by the user before it changes data on the board.
 - `CADM v1` mutating commands (`CAL START`, `CAL STAGE ...`) are marked
-  `is_mutating()` in `cad-mouse-core::proto`; no firmware handler is built yet and
-  nothing in the app sends them. When implemented they must sit behind explicit
-  confirmation, never run on connect/startup, and leave an existing
-  `/calibration.bin` byte-for-byte intact on any failure.
+  `is_mutating()` in `cad-mouse-core::proto`; the app sends them only from an
+  explicit confirmation dialog as `CadmRequest::Confirmed` (`begin_confirmed`),
+  never on connect/startup. Restore re-checks the device calibration identity
+  after confirmation, aborts staging on failure/cancel, and is designed to leave
+  an existing `/calibration.bin` byte-for-byte intact on any failure. No `CADM`
+  firmware handler is built yet, and the simulated device is only active with
+  `--simulate` / `--simulate-serial`.

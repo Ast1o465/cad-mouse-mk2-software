@@ -37,7 +37,8 @@ cad-mouse-core
   hid protocol types and report parsing
   serial debug-log line parser
   LED protocol parser/formatter, config model, exact ring preview renderer
-  CADM v1 versioned device protocol host model (frames, CRC-16, command validation)
+  CADM v1 versioned device protocol host model (frames, CRC-16, command validation,
+  request/reply client, typed replies, CRC-32 backup/restore helpers)
   calibration/status data models
   CSV schema and replay data structures
   pose-session extraction, summary statistics and Markdown report
@@ -50,8 +51,9 @@ cad-mouse-studio
   CSV recorder/player
   LED Lighting Studio (per-LED / per-action editor, live ring feed, profiles)
   3D pose view & session analysis (glam math, egui painter, A/B replay, report export)
+  Device & Calibration tab (CADM v1 status, verified backup, preview/diff,
+  confirmation-gated restore and CAL START; serial worker router + simulated device)
   headless report CLI (--report / --compare / --out)
-  later: calibration workflows
 ```
 
 ### Known firmware facts relevant to the host app
@@ -305,11 +307,21 @@ implementation, chunked backup request planning, `assemble_backup` verification
 and `build_restore_plan` (BEGIN + sequential WRITE chunks + COMMIT); its 4 unit
 tests run a full two-way mock-device backup/restore exchange, including
 tampered-CRC, incomplete-commit and abort cases that leave the existing
-calibration bytes unchanged. Workspace total: 91 tests (72 core + 19 studio).
-The firmware handler and host serial-worker/GUI integration have **not** been
-started; no CADM firmware was built or flashed and the stable firmware is
-untouched. Firmware work needs explicit user consent for a separate development
-build; mutating commands will require a confirmation dialog.
+calibration bytes unchanged. Phase 2 host integration is now also implemented:
+`CadmRouter` in the serial worker routes `CADM ` lines through `ProtocolClient`
+with a single debug/LED/CADM TX queue, a simulated `CADM v1` device (36-byte
+synthetic calibration, staged restore, busy `CAL START`) runs inside the
+`SIMULATED` serial port, and the **Device & Calibration** tab provides automatic
+read-only status, `INFO caps` gating, verified backup with a strict `.crc32`
+sidecar, restore validation/preview/diff, explicit checkbox confirmation,
+post-confirm calibration identity re-check, staged restore with cancel/`ABORT`
+and confirmed `CAL START`. Workspace total: 110 tests (72 core + 38 studio);
+studio tests include an end-to-end simulated-serial state-machine flow for
+backup, tampered-file refusal, cancel during `WRITE`, confirmed multi-chunk
+restore and `CAL START`. No CADM firmware handler exists yet, no CADM firmware
+was built or flashed, and the stable firmware is untouched; interactive GUI and
+hardware acceptance sessions still require explicit user consent. Firmware work
+also needs explicit consent for a separate development build.
 
 Protocol requirements:
 
@@ -422,27 +434,50 @@ calibration unchanged.
 
 ### Phase 2 — Host `CADM` integration and calibration workflows (simulated first, no GUI launch required for development)
 
-1. **Serial worker router** — route `CADM ` lines to `ProtocolClient` while
-   keeping debug-log lines and `LED` handling intact; one writer queue for all
-   host-to-device lines (debug keepalive, `LED ...`, `CADM ...`); surface typed
-   timeouts/errors to the UI without blocking; keep the client strictly
-   single-in-flight.
-2. **Simulated CADM device** — extend the `SIMULATED` serial port to answer
-   `CADM` commands (including a staged restore with failure cases) so the full
-   flow can be tested without hardware or a GUI.
-3. **Device & Calibration tab** — read-only device/calibration status panel;
-   backup downloads via `CAL READ` + `assemble_backup` and saves a file with its
-   CRC-32; restore validates file size/CRC-32 and `CAL STATUS`, shows a diff/
-   summary, and requires an explicit confirmation dialog (typed confirmation or
-   checkbox) before `begin_confirmed` is used; progress, cancel (`ABORT`) and
-   clear error reporting. Mutating commands are never sent automatically on
-   connect/startup.
-4. **Acceptance** — automated tests over mock transport; GUI verification with
-   the simulator when the user allows a GUI session; then a consented hardware
-   session (query status, verified backup, confirmed restore, abort/tamper
-   leaves calibration intact).
+**Status notes (2026-12-25):** steps 1–3 are implemented and unit/simulator
+tested. Step 1+2 were committed as `0a0b060`; step 3 as `708e042`, with
+capability gating, strict sidecar parsing and end-to-end simulated-serial
+state-machine tests added in `0d87c64`. Workspace is green at 110 tests
+(72 core + 38 studio), `cargo clippy --workspace --all-targets -- -D warnings`
+and `cargo fmt --all -- --check`. Interactive GUI and hardware acceptance have
+not been run because both require explicit user consent; no `CADM` firmware
+handler exists yet.
+
+1. **Serial worker router** *(done)* — route `CADM ` lines to `ProtocolClient`
+   while keeping debug-log lines and `LED` handling intact; one writer queue for
+   all host-to-device lines (debug keepalive, `LED ...`, `CADM ...`); surface
+   typed timeouts/errors to the UI without blocking; keep the client strictly
+   single-in-flight. `CadmRequest::Read` / `Confirmed` keep mutations behind
+   `begin_confirmed`; `CadmEvent` carries typed outcomes and the router never
+   retries mutating requests.
+2. **Simulated CADM device** *(done)* — extend the `SIMULATED` serial port to
+   answer `CADM` commands (including a staged restore with failure cases) so the
+   full flow can be tested without hardware or a GUI. It advertises
+   `fw=0.4.0-dev` and all v1 capabilities, starts with a 36-byte calibration
+   image, preserves simulation state across a simulated port reopen, and rejects
+   a second `CAL START` with `busy`.
+3. **Device & Calibration tab** *(done)* — read-only device/calibration status
+   panel; auto read-only `INFO` → `STATUS` → `CAL STATUS` on connect; `INFO caps`
+   gating for each workflow; backup downloads via `CAL READ` +
+   `assemble_backup`, verifies size/CRC-32 and saves image + strict `.crc32`
+   sidecar without overwriting; restore validates path/size/sidecar/CRC-32 and a
+   fresh `CAL STATUS`, shows size delta/CRC equality/byte diff when cached, and
+   requires an explicit checkbox confirmation dialog before
+   `begin_confirmed` is used, followed by a fresh `CAL STATUS` identity re-check;
+   progress, cancel (`ABORT`) and clear error reporting (including uncertain
+   stage warnings on abort failure/disconnect); confirmed `CAL START` dialog.
+   Mutating commands are never sent automatically on connect/startup.
+4. **Acceptance** — *automated part done:* mock-transport core tests plus
+   end-to-end simulated-serial studio tests (auto refresh, backup, tampered-file
+   refusal, preview/diff, cancel during `WRITE` with `ABORT` leaving calibration
+   intact, confirmed multi-chunk restore verified by read-back, `CAL START`
+   accepted/busy, post-confirm identity mismatch). *Pending explicit consent:*
+   interactive GUI verification with `--simulate-serial`; then a consented
+   hardware session after the Phase 1 firmware handler exists (query status,
+   verified backup, confirmed restore, abort/tamper leaves calibration intact).
 5. **Release** — bump to `0.4.0`, update `PROTOCOL.md`/README/PLAN status, tag
-   `v0.4.0` and publish.
+   `v0.4.0` and publish. *(Host release; firmware handler and hardware
+   acceptance remain pending and are not claimed by this release.)*
 
 ### Phase 3 — Milestone 5: host profiles, then validated firmware config
 
@@ -474,10 +509,14 @@ confirmation before copying, and never auto-flash on startup/connect. Release
 
 ### Immediate work queue
 
-1. Start with Phase 1A/1B (with consent for the development firmware changes)
-   and/or Phase 2A/2B (host router + simulated CADM device), since neither needs
-   a GUI launch or flashing hardware.
-2. Do Phase 0 GUI acceptance and publish `v0.3.0` as soon as the user permits a
-   short GUI run.
-3. Proceed through Phase 2 hardware verification only with explicit consent, then
-   Phase 3 and Phase 4 in order.
+1. Phase 0 and `v0.3.0` are complete; Phase 2 steps 1–3 (serial worker router,
+   simulated CADM device, Device & Calibration tab) and automated simulator tests
+   are complete and committed, and the host release is `v0.4.0`.
+2. With explicit user consent: run the interactive GUI acceptance with
+   `--simulate-serial` (status, backup, tampered-file refusal, preview/diff,
+   confirmed restore, cancel/`ABORT`, `CAL START`) and, separately, implement and
+   build Phase 1 (`CADM v1` firmware handler behind a development flag; never
+   auto-flash).
+3. Only after the firmware handler builds and the user consents: run the hardware
+   session (read-only status, verified backup, confirmed restore, abort/tamper
+   leaves calibration intact). Then proceed to Phase 3 and Phase 4 in order.

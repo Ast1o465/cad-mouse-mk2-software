@@ -23,7 +23,7 @@ Fork of [`sb-ocr/cad-mouse-mk2`](https://github.com/sb-ocr/cad-mouse-mk2) combin
 | `enclosure/` | Upstream | Original Fusion 360, STEP, and STL files (spring & shell) |
 | `pcbs/` | Upstream | Original PCB sources, BOM, Gerber, and PnP files |
 | `firmware/` | **Modified** | EKF dual-core RP2040/RP2350 firmware (**`TLI493D-A1B6`**) with opt-in `DBG ON/OFF/PING` runtime stream and runtime-configurable LED controller |
-| `software/` | **New (Rust)** | **CAD Mouse Studio** workspace (`cad-mouse-core` + `cad-mouse-studio`): HID monitor, serial diagnostics, CSV replay, LED Lighting Studio, 3D pose view & session analysis |
+| `software/` | **New (Rust)** | **CAD Mouse Studio** workspace (`cad-mouse-core` + `cad-mouse-studio`): HID monitor, serial diagnostics, CSV replay, LED Lighting Studio, Device & Calibration (`CADM v1` host workflows), 3D pose view & session analysis |
 | `NOTICE.md` | **New** | Attribution, upstream credits, and list of modified files |
 | `LICENSE` | Upstream | **CC BY-NC-SA 4.0** license (preserved intact) |
 
@@ -32,7 +32,7 @@ Fork of [`sb-ocr/cad-mouse-mk2`](https://github.com/sb-ocr/cad-mouse-mk2) combin
 ## Features — CAD Mouse Studio (`software/`)
 
 Written as a two-crate Rust workspace:
-- **`cad-mouse-core`** — hardware-independent HID/log parsers, CSV recording format, pose-session extraction/summary/report helpers, and statistics helpers (unit-testable without a mouse).
+- **`cad-mouse-core`** — hardware-independent HID/log parsers, CSV recording format, pose-session extraction/summary/report helpers, statistics helpers, and the `CADM v1` frame/client/calibration models (unit-testable without a mouse).
 - **`cad-mouse-studio`** — native desktop GUI built with `eframe`/`egui`.
 
 ### 1. HID Monitor (Read-Only)
@@ -55,15 +55,23 @@ Written as a two-crate Rust workspace:
 - **Base Mode & Power Transitions:** global enable, mode, colors, global brightness, step timing and wake/sleep fade durations.
 - **Profiles & Persistence:** JSON import/export, Live apply, Read from Mouse, Apply Now, Save to Flash (`/led_config.bin`), Reload Flash, Reset Defaults and a confirmed Factory Reset. Until you save, the ring behaves exactly like the default firmware.
 
-### 4. 3D Pose View & Session Analysis
+### 4. Device & Calibration (`CADM v1` host workflows)
+- **Read-Only Device Status:** connecting automatically reads `INFO`, `STATUS` and `CAL STATUS` over checksummed `CADM v1` frames, showing firmware/board/capabilities, state, calibration load, sensor health and stored calibration presence/size/CRC-32. Nothing is mutated on connect or startup.
+- **Capability Gating:** backup requires `cal_status` + `cal_read`, restore preview requires `cal_status`, confirmed restore also requires `cal_stage`, and fresh calibration requires `cal_start`; unsupported controls stay disabled with an explanation.
+- **Verified Backup:** reads `/calibration.bin` in chunks, verifies size and CRC-32 against `CAL STATUS`, and saves the image plus a strict `.crc32` sidecar (`CRC32 <8 uppercase hex>`) without overwriting existing files.
+- **Safe Restore:** validates file size and sidecar CRC-32 locally, compares against a fresh `CAL STATUS` (size delta, CRC-32 equality and byte diff when current bytes are cached), requires an explicit checkbox confirmation, re-checks device identity, then sends `CAL STAGE BEGIN/WRITE/COMMIT`; cancel or failure sends `CAL STAGE ABORT` and clear warnings cover uncertain stage state after a disconnect.
+- **Fresh Calibration:** sends `CAL START` only after a separate confirmation dialog and reports accepted, busy or unknown outcomes distinctly.
+- **Firmware Status:** the full `CADM v1` firmware handler is **not implemented yet**, so real hardware running the current firmware will not answer these queries; the host side, simulated device and UI are fully testable with `--simulate` / `--simulate-serial`.
+
+### 5. 3D Pose View & Session Analysis
 - **Live 3D Pose Indicator:** lightweight 3D body with X/Y/Z and RX/RY/RZ axes driven by live HID report `0x01` (normalized to `±350`, rotation shown at ±45°), with an orbit camera (drag to rotate, double-click to reset) and a live position trail.
 - **Session Replay & Side-by-Side Comparison:** loads one or two recorded serial CSV sessions (Session A / Session B) and replays them with a shared timeline (play/pause, restart, 0.5×/1×/2× speed, seek slider). Each session gets its own 3D view with trail; works fully offline without a mouse connected.
 - **Selected-Axis Plots & Summary:** time plots for any combination of X/Y/Z/RX/RY/RZ with a playback cursor, per-session summary tables (min, max, peak-to-peak, mean, RMS, noise) and a `B − A` comparison table.
 - **Report Export:** writes a Markdown summary report (per-channel min/max/noise/RMS plus optional `B − A` comparison) to `recordings/session_report.md` by default.
 - **Headless Report Mode:** `cad-mouse-studio --report <session.csv> [--compare <session_b.csv>] [--out <report.md>]` generates the same report without opening a window or touching any device (prints to stdout unless `--out` is given); `--help` lists all options.
 
-### 5. Hardware-Free Simulation
-You can test the full UI, graphs, statistics, CSV replay, 3D pose view & session analysis and the LED Lighting Studio (including the simulated LED firmware with live pixel feed) without plugging in a mouse:
+### 6. Hardware-Free Simulation
+You can test the full UI, graphs, statistics, CSV replay, Device & Calibration workflows, 3D pose view & session analysis and the LED Lighting Studio without plugging in a mouse. The simulated serial port includes both the simulated LED firmware with live pixel feed and a simulated `CADM v1` device (36-byte calibration image, staged restores and `CAL START` emulation):
 ```bash
 cd software
 cargo run -p cad-mouse-studio -- --simulate          # simulate both HID and serial
@@ -107,8 +115,12 @@ The LED command set uses strict single-space tokenization, exact field counts, `
 - Existing HID reports, button behavior, calibration logic, and saved calibration data remain unchanged. LED settings only change when sent with `LED SET/PIX/ALL/ACT/...` and are only persisted to flash with an explicit `LED SAVE`.
 - Nothing is flashed automatically by CAD Mouse Studio.
 
-### Versioned Device Protocol (`CADM v1`, design + host model)
-The next protocol layer for calibration/status operations is `CADM v1` — checksummed ASCII frames (`CADM v1 <seq> <body> *<CRC16>`) with read-only queries (`PING`, `INFO`, `STATUS`, `CAL STATUS`, `CAL READ`) and confirmation-gated mutating commands (`CAL START`, staged `CAL STAGE BEGIN/WRITE/COMMIT/ABORT` restore). The full specification and wire examples are in [`software/PROTOCOL.md`](software/PROTOCOL.md); the host-side frame/command model, request/reply client state machine and calibration backup/restore planning/verification helpers (sequence matching, timeouts, explicit mutation gate, mock-transport tests) are implemented in `cad-mouse-core::proto`, `proto_client` and `proto_calibration`. **Firmware support is not implemented yet** — no CADM handler has been built or flashed, the stable firmware is untouched, and nothing in the app sends CADM commands automatically.
+### Versioned Device Protocol (`CADM v1`, host + GUI implemented, firmware handler pending)
+The protocol layer for calibration/status operations is `CADM v1` — checksummed ASCII frames (`CADM v1 <seq> <body> *<CRC16>`) with read-only queries (`PING`, `INFO`, `STATUS`, `CAL STATUS`, `CAL READ`) and confirmation-gated mutating commands (`CAL START`, staged `CAL STAGE BEGIN/WRITE/COMMIT/ABORT` restore). The full specification, wire examples, host integration and `.crc32` sidecar format are in [`software/PROTOCOL.md`](software/PROTOCOL.md).
+
+The host side is implemented in `cad-mouse-core::proto`, `proto_client` and `proto_calibration` (frame/command model, single-in-flight request/reply client with 500 ms timeout and explicit mutation gate, CRC-32, chunked backup verification and restore planning) plus the serial worker's `CadmRouter` (routes `CADM ` lines, unified debug/LED/CADM TX queue, typed events) and the **Device & Calibration** tab (auto read-only status on connect, `INFO caps` gating, verified backup with sidecar, restore validation/preview/diff, explicit checkbox confirmation, post-confirm identity re-check, staged restore with cancel/`ABORT`, disconnect warnings and confirmed `CAL START`). A simulated `CADM v1` device is available with `--simulate` / `--simulate-serial`.
+
+**Firmware support is not implemented yet** — no `CADM` handler has been built or flashed, the stable firmware is untouched, and connecting/starting the app never sends mutating commands automatically. Firmware work is gated on explicit consent for a separate development build.
 
 ---
 

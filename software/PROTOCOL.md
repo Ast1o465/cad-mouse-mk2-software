@@ -1,11 +1,16 @@
 # CAD Mouse MK2 Device Protocol — `CADM v1` (design)
 
-Status: **host-side model implemented, firmware handler not yet implemented.**
-The Rust model lives in `cad-mouse-core::proto` (covered by unit tests). Nothing in
-the GUI sends these commands yet, and no firmware for them has been built or flashed.
-Firmware support will be developed on a separate development build and flashed only
-with explicit user consent; the stable firmware in `firmware/Stable_Firmware_RP2040/`
-is never touched.
+Status: **host-side model, serial worker router, simulated device and Device &
+Calibration tab implemented; firmware handler not yet implemented.**
+The Rust model lives in `cad-mouse-core::{proto, proto_client, proto_calibration}`,
+the serial worker routes `CADM` lines through `ProtocolClient`, and the app's
+**Device & Calibration** tab drives the read-only queries, verified calibration
+backup and confirmation-gated restore / fresh-calibration workflows. A simulated
+`CADM v1` device is built into `--simulate` / `--simulate-serial` so the complete
+host flow can be exercised without hardware. No `CADM` firmware handler has been
+built or flashed, and no hardware has run the protocol yet. Firmware support will
+be developed on a separate development build and flashed only with explicit user
+consent; the stable firmware in `firmware/Stable_Firmware_RP2040/` is never touched.
 
 `CADM v1` is a versioned, checksummed ASCII protocol for calibration and status
 operations over the existing USB serial debug stream (115200 baud). It coexists with
@@ -125,7 +130,7 @@ Firmware, board and capability identification. Required reply fields:
 | Field | Meaning |
 | --- | --- |
 | `proto` | Protocol version; must be `1`. |
-| `fw` | Firmware version string without spaces, e.g. `0.3.0-dev`. |
+| `fw` | Firmware version string without spaces, e.g. `0.4.0-dev`. |
 | `board` | `rp2040` or `rp2350`. |
 | `caps` | Comma-separated capability tokens; unknown tokens are ignored by the host. |
 
@@ -294,7 +299,7 @@ CADM v1 1 PING *8ADC
 CADM v1 1 OK PING *9321
 
 CADM v1 2 INFO *21DD
-CADM v1 2 OK INFO proto=1 fw=0.3.0-dev board=rp2040 caps=debug_stream,led,cal_status,cal_read,cal_start,cal_stage *AC7F
+CADM v1 2 OK INFO proto=1 fw=0.4.0-dev board=rp2040 caps=debug_stream,led,cal_status,cal_read,cal_start,cal_stage *34D5
 
 CADM v1 3 STATUS *CFC5
 CADM v1 3 OK STATUS state=RUNNING cal_load=file sensor=ok debug_stream=1 led_watch=0 *5614
@@ -342,8 +347,7 @@ CADM v1 0 ERR bad_checksum *3324
 - `parse_fields` for strict `key=value` reply fields and the `error_codes`
   constants
 
-It performs no I/O and is not yet wired to the serial worker or GUI. Its 8 unit
-tests cover the standard CRC vector, round-tripping every command variant,
+It performs no I/O. Its 8 unit tests cover the standard CRC vector, round-tripping every command variant,
 documented example frames, OK/ERR field and detail decoding, malformed/corrupt
 frame rejection, argument validation and the read-only/mutating classification.
 
@@ -368,8 +372,9 @@ request/reply state machine on top of the frame model:
 Its 8 unit tests drive a mock device over encoded request/reply frames (read-only
 exchange with interleaved log lines, mutating-command gate, error/timeout/stale/
 corrupt-reply classification, sequence wrap, protocol violations, and all typed
-parsers including malformed-field rejection). The module performs no I/O and is
-not yet connected to the serial worker or GUI.
+parsers including malformed-field rejection). The module performs no I/O; the
+serial worker drives it as described under
+[Host integration](#host-integration-implemented).
 
 `software/crates/cad-mouse-core/src/proto_calibration.rs` adds the pure
 calibration-transfer helpers:
@@ -393,8 +398,112 @@ actual encoded frames: `CAL STATUS` → chunked backup `CAL READ` → verified
 `assemble_backup`; restore planning and confirmed staged upload → verified
 commit; tampered-CRC, incomplete-commit and abort cases all leaving the mock
 device's existing calibration bytes unchanged; and invalid image/backup
-rejection. Workspace total is 91 tests (72 core + 19 studio); these tests are
-host-model tests only — no hardware has run the protocol yet.
+rejection. Workspace total is 110 tests (72 core + 38 studio); the core
+protocol/model tests use mock devices only and no hardware has run the protocol
+yet.
+
+## Host integration (implemented)
+
+`software/crates/cad-mouse-studio/src/serial_worker.rs` integrates the host model
+with the serial port:
+
+- `CadmRouter` wraps `ProtocolClient` on the serial worker thread. `handle_line`
+  consumes only lines starting with `CADM ` and returns every other line to the
+  existing debug/LED path, so `DBG ...`, `LED ...` and `LED LIVE ...` keep working
+  unchanged while a request is pending.
+- Read-only requests use `CadmRequest::Read`; mutating requests use
+  `CadmRequest::Confirmed`, which calls `ProtocolClient::begin_confirmed`. The
+  worker never upgrades a read into a mutation and never retries a mutating
+  command. A single TX queue serializes debug keepalive, LED and `CADM` writes so
+  frames are never interleaved on the wire, and the client stays single-in-flight
+  with the 500 ms reply timeout.
+- Typed `CadmEvent` outcomes (matched reply, device error, frame/invalid-frame and
+  unexpected-reply diagnostics, protocol violation, timeout, rejected, write
+  failure, cancellation) are forwarded to the UI without blocking. Device-originated
+  frame errors and invalid/unexpected frames are non-terminal diagnostics; matched
+  errors, protocol violations, timeouts, rejected/write-failed/cancelled requests are
+  terminal for the active operation.
+
+### Simulated CADM device
+
+The `SIMULATED` serial port answers `PING`, `INFO`, `STATUS`, `CAL STATUS`,
+`CAL READ`, `CAL START` and the full `CAL STAGE BEGIN/WRITE/COMMIT/ABORT` flow.
+Its `INFO` advertises `debug_stream,led,cal_status,cal_read,cal_start,cal_stage`
+and `fw=0.4.0-dev`; it starts with a synthetic 36-byte calibration image, enforces
+sequential offsets, size and CRC-32 at commit, rejects a second `CAL START` with
+busy until the port is reopened, and treats `ABORT` as idempotent. Failed or
+aborted stages discard only the staged data and leave the current calibration
+bytes unchanged. Simulated calibration state survives closing and reopening the
+simulated port within the same worker session.
+
+### Device & Calibration tab
+
+`software/crates/cad-mouse-studio/src/calibration_view.rs` implements the tab and
+its state machine:
+
+- **Connection and status:** on each new connection (generation change) the app
+  automatically performs only the read-only sequence `INFO` → `STATUS` →
+  `CAL STATUS`. It displays firmware/board/capabilities, state, calibration load,
+  sensor health, stream flags, calibration size/CRC-32/presence and optional
+  last-run statistics. No mutating command and no calibration data read is issued
+  on connect or startup.
+- **Capability gating:** workflows are enabled only when `INFO caps` advertises
+  what they need: backup requires `cal_status` + `cal_read`; restore preview
+  requires `cal_status`; confirmed restore additionally requires `cal_stage`;
+  fresh calibration requires `cal_start`. Missing capabilities or a missing
+  `INFO` reply disable the corresponding controls with an explanation. Unknown
+  capability tokens are ignored.
+- **Verified backup:** `CAL STATUS` → `build_backup_requests` → sequential
+  `CAL READ` chunks → `assemble_backup` → re-check size and CRC-32 against
+  `CAL STATUS` → save image plus sidecar. The backup path must be non-empty and
+  must not already exist (nor may its sidecar); existing files are never
+  overwritten. The image must be `1..=4096` bytes. The sidecar path is the exact
+  image path with `.crc32` appended (`calibration.bin` →
+  `calibration.bin.crc32`) and its body is strictly
+  `CRC32 <8 uppercase hex>\n` (a single trailing LF or CRLF is accepted, no other
+  text, lowercase hex or bare CR). If saving the sidecar fails, the new image is
+  removed. Cancel or any verification/read error writes no file.
+- **Restore validation and preview:** the chosen file is loaded and validated
+  locally (non-empty path, size `1..=4096`, strict sidecar present and matching
+  image CRC-32) before any device command. A fresh `CAL STATUS` is then compared
+  with the file: presence, byte count, size delta (`file − device`), CRC-32
+  equality, and a byte-level diff when the current image bytes are cached in the
+  session (for example after a backup). An identical file disables restore.
+  Tampered images, wrong/missing/lowercase sidecars and oversized or empty
+  images are rejected with no device command.
+- **Confirmed restore:** the preview has a *Review & confirm restore...* dialog
+  requiring a checked confirmation box before anything is sent. After
+  confirmation the host re-reads `CAL STATUS` and compares the device identity
+  `(present, bytes, crc32)` with the preview identity. If it changed, the
+  operation stops with nothing written and the preview is cleared. Only then are
+  `CAL STAGE BEGIN`, sequential `CAL STAGE WRITE` chunks and `CAL STAGE COMMIT`
+  sent via `CadmRequest::Confirmed` (single allowed path). A pre-write cancel sends
+  no mutation. A cancel after `BEGIN`/while a `WRITE` is in flight, or any error
+  during `WRITE`/`COMMIT`, sends `CAL STAGE ABORT`; an uncertain `BEGIN` outcome
+  also sends `ABORT`, while an explicit `BEGIN` rejection means no stage was
+  opened. A successful commit clears the preview, updates the cached current
+  bytes and refreshes device status; if a subsequent status refresh fails the
+  commit result is kept and a warning is shown.
+- **Disconnect / cancel safety:** only one operation (`Refresh`, `Backup`,
+  `PreviewRestore`, `Restore` or `CalStart`) can be active. A generation change or
+  disconnect resets session state. If a restore had progressed past the
+  post-confirm `CAL STATUS` re-check, the UI warns that the staging file may stay
+  active on the device until its 30 s idle timeout or a device reset; if
+  `CAL STAGE ABORT` itself fails, a similar warning is shown.
+- **Fresh calibration:** *Start fresh calibration...* opens a separate
+  confirmation checkbox dialog; only on confirm is `CAL START` sent via
+  `CadmRequest::Confirmed`, followed by a read-only status refresh. Device errors
+  (for example `busy`) and unknown outcomes are reported distinctly.
+
+Automated studio tests cover the sidecar format, backup save/load and overwrite
+protection, tampered/empty/oversized rejection, byte diff and preview comparison,
+calibration identity matching, capability gating, post-confirm identity mismatch,
+and an end-to-end simulated-serial state-machine flow (auto refresh, verified
+backup, tampered-file refusal, alternate multi-chunk preview, cancel during a
+`WRITE` with `ABORT` leaving calibration intact, confirmed restore verified by a
+read-back, and `CAL START` accepted/busy). The interactive GUI window and
+hardware sessions have not yet been run; hardware needs the Phase 1 firmware
+handler and explicit consent.
 
 ## Coexistence with the current firmware serial interface
 
@@ -436,16 +545,18 @@ not runtime-editable.
 3. Add `CAL START` as a deferred flag consumed by the main loop (same path as the
    dual long button press), only when in `RUNNING`/`RUNNING_WITHOUT_CALIBRATION`
    and no calibration/stage is active; all existing `DEBUG_*` flags stay `0`.
-4. Host integration: serial worker line router, request/response matching by
-   sequence with 500 ms timeout, read-only device info panel, and a calibration
-   tab where every mutating command sits behind an explicit confirmation dialog
-   (backup downloads `/calibration.bin` + CRC-32; restore validates file size,
-   CRC-32 and on-device `CAL STATUS` before commit). Never auto-send mutating
-   commands and never reset the mouse automatically.
+4. Host integration *(implemented in Phase 2)*: serial worker line router,
+   request/response matching by sequence with 500 ms timeout, read-only device
+   info panel, and a calibration tab where every mutating command sits behind an
+   explicit confirmation dialog (backup downloads `/calibration.bin` + CRC-32;
+   restore validates file size, CRC-32 and on-device `CAL STATUS` before commit).
+   Never auto-send mutating commands and never reset the mouse automatically.
 
 Acceptance for Milestone 4 (from `PLAN.md`): two-way protocol tests with a mock
 transport; on hardware, every mutating command is confirmed by the user, a backup
 is read back and verified, and a failed restore leaves the existing calibration
 intact. The mock-transport part is covered by the host-model unit tests
-(`proto_client` and `proto_calibration`); hardware testing happens only with
-explicit user consent.
+(`proto_client` and `proto_calibration`), and the full host workflow is covered by
+the simulated-device tests in `serial_worker` and `calibration_view`. Firmware
+handler implementation, interactive GUI acceptance and hardware testing remain
+pending and happen only with explicit user consent.
