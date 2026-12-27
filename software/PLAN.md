@@ -607,7 +607,12 @@ confirmation before copying, and never auto-flash on startup/connect. Release
 **Firmware Update** tab, 19 new tests, workspace total 149) with no firmware
 changes and no hardware access. Automated tests run on temporary folders with
 synthetic UF2 blocks; a real bootloader copy and interactive GUI inspection
-remain pending explicit user go-ahead. Workspace version bumped to `0.6.0`.*
+remain pending explicit user go-ahead. Workspace version bumped to `0.6.0`.
+Annotated tag `v0.6.0` pushed; release workflow run `52169057216` succeeded and
+published
+<https://github.com/Ast1o465/cad-mouse-mk2-software/releases/tag/v0.6.0> with
+Windows/Linux binaries and RP2040/RP2350 UF2 assets (host release; no firmware
+source changes).*
 
 ### Phase 5 — Hardening and maintenance (ongoing)
 
@@ -633,8 +638,10 @@ remain pending explicit user go-ahead. Workspace version bumped to `0.6.0`.*
    are done on 2026-12-27 with no firmware changes, no hardware access and no
    GUI launch required for the automated checks; the workspace builds clean
    with 149 tests (99 core + 50 studio), clippy `-D warnings` and fmt
-   `--check`. Neither tab has yet been interactively inspected under
-   `--simulate`, and no real bootloader drive was written.
+   `--check`. Release `v0.6.0` was published
+   (<https://github.com/Ast1o465/cad-mouse-mk2-software/releases/tag/v0.6.0>).
+   Neither tab has yet been interactively inspected under `--simulate`, and no
+   real bootloader drive was written.
 3. With explicit user consent: implement and build Phase 1 (`CADM v1` firmware
    handler behind a development flag; never auto-flash), then run the consented
    hardware session (read-only status, verified backup, confirmed restore,
