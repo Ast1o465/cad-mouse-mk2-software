@@ -8,6 +8,7 @@ mod profiles_view;
 mod recorder;
 mod serial_view;
 mod serial_worker;
+mod update_view;
 
 use app::{CadMouseStudioApp, StartupOptions};
 use eframe::egui;

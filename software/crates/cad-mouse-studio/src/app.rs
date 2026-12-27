@@ -13,6 +13,7 @@ use crate::led_view::LedPanel;
 use crate::pose_view::{LiveHidPose, PosePanel};
 use crate::profiles_view::ProfilesPanel;
 use crate::serial_view::SerialPanel;
+use crate::update_view::UpdatePanel;
 
 /// Command-line selected simulation modes.
 #[derive(Debug, Clone, Copy, Default)]
@@ -29,6 +30,7 @@ enum Tab {
     Led,
     Pose,
     Profiles,
+    Update,
 }
 
 const MAX_RAW_REPORTS: usize = 200;
@@ -53,6 +55,7 @@ pub struct CadMouseStudioApp {
     led: LedPanel,
     pose: PosePanel,
     profiles: ProfilesPanel,
+    update: UpdatePanel,
     simulated: bool,
     selected_tab: Tab,
     started: Instant,
@@ -86,6 +89,7 @@ impl CadMouseStudioApp {
         let led = LedPanel::new();
         let pose = PosePanel::new();
         let profiles = ProfilesPanel::new();
+        let update = UpdatePanel::new();
 
         Self {
             worker,
@@ -94,6 +98,7 @@ impl CadMouseStudioApp {
             led,
             pose,
             profiles,
+            update,
             simulated: options.simulate_hid,
             selected_tab: if options.simulate_serial {
                 Tab::Serial
@@ -540,6 +545,7 @@ impl eframe::App for CadMouseStudioApp {
         prune_times(&mut self.axes_times, now);
         prune_times(&mut self.button_times, now);
         self.profiles.tick(now);
+        self.update.tick();
         self.serial.tick(now);
         self.calibration.tick(&mut self.serial);
         self.led.tick(now, &mut self.serial);
@@ -584,6 +590,7 @@ impl eframe::App for CadMouseStudioApp {
                 ui.selectable_value(&mut self.selected_tab, Tab::Led, "LED Lighting");
                 ui.selectable_value(&mut self.selected_tab, Tab::Pose, "Pose & Sessions");
                 ui.selectable_value(&mut self.selected_tab, Tab::Profiles, "Profiles (PC)");
+                ui.selectable_value(&mut self.selected_tab, Tab::Update, "Firmware Update");
             });
             ui.separator();
 
@@ -594,6 +601,7 @@ impl eframe::App for CadMouseStudioApp {
                 Tab::Led => self.led.ui(ui, now, &mut self.serial, live_hid),
                 Tab::Pose => self.pose.ui(ui),
                 Tab::Profiles => self.profiles.ui(ui, self.axes.values()),
+                Tab::Update => self.update.ui(ui),
             }
         });
 
@@ -629,11 +637,17 @@ impl eframe::App for CadMouseStudioApp {
         } else {
             200
         };
+        let update_repaint_ms = if self.selected_tab == Tab::Update && self.update.wants_repaint() {
+            50
+        } else {
+            200
+        };
         let repaint_ms = hid_repaint_ms
             .min(serial_repaint_ms)
             .min(calibration_repaint_ms)
             .min(led_repaint_ms)
-            .min(pose_repaint_ms);
+            .min(pose_repaint_ms)
+            .min(update_repaint_ms);
         ui.ctx()
             .request_repaint_after(Duration::from_millis(repaint_ms));
     }
