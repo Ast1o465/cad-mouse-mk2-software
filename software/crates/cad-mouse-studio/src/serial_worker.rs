@@ -256,6 +256,12 @@ impl Drop for SerialWorker {
     fn drop(&mut self) {
         let _ = self.command_tx.send(SerialCommand::Shutdown);
         if let Some(handle) = self.join_handle.take() {
+            // The worker can be blocked sending a state event into a full
+            // queue. Drain events while waiting so shutdown cannot deadlock.
+            while !handle.is_finished() {
+                while self.event_rx.try_recv().is_ok() {}
+                thread::sleep(Duration::from_millis(1));
+            }
             let _ = handle.join();
         }
     }
@@ -2840,6 +2846,40 @@ mod tests {
             other => panic!("expected cancellation, got {other:?}"),
         }
         assert!(router.cancel("again").is_none());
+    }
+
+    #[test]
+    fn dropping_worker_drains_a_full_event_queue_instead_of_deadlocking() {
+        let (blocked_tx, blocked_rx) = mpsc::channel();
+        let worker = SerialWorker::spawn_with(move |_command_rx, event_tx| {
+            let ctx = egui::Context::default();
+            while event_tx
+                .try_send(SerialEvent::Line {
+                    at: Instant::now(),
+                    raw: "Estimated State:".to_owned(),
+                    event: LogEvent::StateHeader,
+                })
+                .is_ok()
+            {}
+            blocked_tx.send(()).expect("signal full queue");
+            // This state event uses the blocking path and can only complete
+            // once the owner drains the queue during Drop.
+            send_event(&event_tx, &ctx, SerialEvent::Error("blocked".to_owned()));
+        });
+        blocked_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("worker filled the queue");
+        thread::sleep(Duration::from_millis(20));
+
+        let (done_tx, done_rx) = mpsc::channel();
+        let joiner = thread::spawn(move || {
+            drop(worker);
+            done_tx.send(()).expect("signal drop finished");
+        });
+        done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("worker Drop deadlocked on a full event queue");
+        joiner.join().expect("drop thread");
     }
 
     fn wait_for_simulated_event(

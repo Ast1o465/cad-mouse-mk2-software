@@ -150,6 +150,12 @@ impl Drop for HidWorker {
     fn drop(&mut self) {
         let _ = self.command_tx.send(HidCommand::Shutdown);
         if let Some(handle) = self.join_handle.take() {
+            // The worker can be blocked sending a state event into a full
+            // queue. Drain events while waiting so shutdown cannot deadlock.
+            while !handle.is_finished() {
+                while self.event_rx.try_recv().is_ok() {}
+                thread::sleep(Duration::from_millis(1));
+            }
             let _ = handle.join();
         }
     }
@@ -524,6 +530,51 @@ mod tests {
             };
             assert_eq!(bits, expected_bits, "phase {phase} buttons");
         }
+    }
+
+    #[test]
+    fn dropping_worker_drains_a_full_event_queue_instead_of_deadlocking() {
+        let (command_tx, _command_rx) = mpsc::channel();
+        let (event_tx, event_rx) = mpsc::sync_channel(2);
+        let (blocked_tx, blocked_rx) = mpsc::channel();
+        let handle = thread::spawn(move || {
+            let ctx = egui::Context::default();
+            while event_tx
+                .try_send(HidEvent::Report {
+                    at: Instant::now(),
+                    raw: Vec::new(),
+                    parsed: Err(ReportError::TooShort {
+                        id: 1,
+                        expected: 2,
+                        actual: 0,
+                    }),
+                })
+                .is_ok()
+            {}
+            blocked_tx.send(()).expect("signal full queue");
+            // This state event uses the blocking path and can only complete
+            // once the owner drains the queue during Drop.
+            send_event(&event_tx, &ctx, HidEvent::Error("blocked".to_owned()));
+        });
+        blocked_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("worker filled the queue");
+        thread::sleep(Duration::from_millis(20));
+
+        let worker = HidWorker {
+            command_tx,
+            event_rx,
+            join_handle: Some(handle),
+        };
+        let (done_tx, done_rx) = mpsc::channel();
+        let joiner = thread::spawn(move || {
+            drop(worker);
+            done_tx.send(()).expect("signal drop finished");
+        });
+        done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("worker Drop deadlocked on a full event queue");
+        joiner.join().expect("drop thread");
     }
 
     #[test]
