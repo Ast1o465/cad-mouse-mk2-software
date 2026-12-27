@@ -23,7 +23,7 @@ Fork of [`sb-ocr/cad-mouse-mk2`](https://github.com/sb-ocr/cad-mouse-mk2) combin
 | `enclosure/` | Upstream | Original Fusion 360, STEP, and STL files (spring & shell) |
 | `pcbs/` | Upstream | Original PCB sources, BOM, Gerber, and PnP files |
 | `firmware/` | **Modified** | EKF dual-core RP2040/RP2350 firmware (**`TLI493D-A1B6`**) with opt-in `DBG ON/OFF/PING` runtime stream and runtime-configurable LED controller |
-| `software/` | **New (Rust)** | **CAD Mouse Studio** workspace (`cad-mouse-core` + `cad-mouse-studio`): HID monitor, serial diagnostics, CSV replay, LED Lighting Studio, Device & Calibration (`CADM v1` host workflows), 3D pose view & session analysis |
+| `software/` | **New (Rust)** | **CAD Mouse Studio** workspace (`cad-mouse-core` + `cad-mouse-studio`): HID monitor, serial diagnostics, CSV replay, LED Lighting Studio, Device & Calibration (`CADM v1` host workflows), 3D pose view & session analysis, host-only input profiles |
 | `NOTICE.md` | **New** | Attribution, upstream credits, and list of modified files |
 | `LICENSE` | Upstream | **CC BY-NC-SA 4.0** license (preserved intact) |
 
@@ -32,7 +32,7 @@ Fork of [`sb-ocr/cad-mouse-mk2`](https://github.com/sb-ocr/cad-mouse-mk2) combin
 ## Features — CAD Mouse Studio (`software/`)
 
 Written as a two-crate Rust workspace:
-- **`cad-mouse-core`** — hardware-independent HID/log parsers, CSV recording format, pose-session extraction/summary/report helpers, statistics helpers, and the `CADM v1` frame/client/calibration models (unit-testable without a mouse).
+- **`cad-mouse-core`** — hardware-independent HID/log parsers, CSV recording format, pose-session extraction/summary/report helpers, statistics helpers, host-only profile/axis-remap model, and the `CADM v1` frame/client/calibration models (unit-testable without a mouse).
 - **`cad-mouse-studio`** — native desktop GUI built with `eframe`/`egui`.
 
 ### 1. HID Monitor (Read-Only)
@@ -70,8 +70,14 @@ Written as a two-crate Rust workspace:
 - **Report Export:** writes a Markdown summary report (per-channel min/max/noise/RMS plus optional `B − A` comparison) to `recordings/session_report.md` by default.
 - **Headless Report Mode:** `cad-mouse-studio --report <session.csv> [--compare <session_b.csv>] [--out <report.md>]` generates the same report without opening a window or touching any device (prints to stdout unless `--out` is given); `--help` lists all options.
 
-### 6. Hardware-Free Simulation
-You can test the full UI, graphs, statistics, CSV replay, Device & Calibration workflows, 3D pose view & session analysis and the LED Lighting Studio without plugging in a mouse. The simulated serial port includes both the simulated LED firmware with live pixel feed and a simulated `CADM v1` device (36-byte calibration image, staged restores and `CAL START` emulation):
+### 6. Host-Only Input Profiles (PC-side, no firmware changes)
+- **Axis Remapping:** per-profile mapping of the six HID axes (swap/route sources as a permutation, invert any output axis) with a live raw-vs-mapped readout.
+- **Per-Application Profiles:** JSON store on the PC (`profiles.json`) with case-insensitive wildcard rules (`*`, `?`, executable name such as `blender.exe` or `*.exe`). Profiles are checked in list order; the first match wins when auto-switch is enabled, otherwise the manually selected profile applies; with no profile the identity mapping is used.
+- **Scope:** remapping only affects how the studio interprets live HID axes (HID Monitor bars, live 3D pose trail, LED live preview). Raw HID reports, recorded/replayed CSV sessions and the mouse firmware are never modified; the on-device `CFG` block is still planned.
+- **Editor:** create/duplicate/delete/reorder profiles, edit name, application patterns, source/invert per axis, presets, save/reload to disk; an invalid store (duplicate names or patterns, bad names, wrong schema) is rejected before writing.
+
+### 7. Hardware-Free Simulation
+You can test the full UI, graphs, statistics, CSV replay, Device & Calibration workflows, 3D pose view & session analysis, host-only profiles and the LED Lighting Studio without plugging in a mouse. The simulated serial port includes both the simulated LED firmware with live pixel feed and a simulated `CADM v1` device (36-byte calibration image, staged restores and `CAL START` emulation):
 ```bash
 cd software
 cargo run -p cad-mouse-studio -- --simulate          # simulate both HID and serial

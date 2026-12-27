@@ -43,6 +43,7 @@ cad-mouse-core
   CSV schema and replay data structures
   pose-session extraction, summary statistics and Markdown report
   statistics helpers (mean, stddev, drift, RMS)
+  host-only input profiles (six-axis remap, per-application wildcard rules, JSON store)
 
 cad-mouse-studio
   eframe/egui desktop UI
@@ -53,6 +54,7 @@ cad-mouse-studio
   3D pose view & session analysis (glam math, egui painter, A/B replay, report export)
   Device & Calibration tab (CADM v1 status, verified backup, preview/diff,
   confirmation-gated restore and CAL START; serial worker router + simulated device)
+  Profiles (PC) tab (host-only remap editor, application rules, live mapped axes)
   headless report CLI (--report / --compare / --out)
 ```
 
@@ -399,6 +401,24 @@ intact.
 **Acceptance:** invalid/corrupt config is rejected safely; reset restores known-good
 behavior; stable firmware remains flashable at any time.
 
+**Status notes (host-only profiles, Phase 3 step 1, done without firmware
+changes):** `cad-mouse-core::profiles` implements a validated six-axis remap
+(source permutation + per-output inversion, `i16` saturation), named profiles
+with case-insensitive `*`/`?` application patterns matched against the
+executable name, first-match-wins resolution with manual/fallback selection and
+default identity mapping, strict validation (schema version, limits, unique
+names/patterns, no path separators in patterns, active profile exists),
+atomic JSON save (sibling `.tmp` + rename) and load/default helpers (15 unit
+tests). `cad-mouse-studio` adds the **Profiles (PC)** tab
+(`profiles_view.rs`: editor, presets, save/reload, live raw-vs-mapped readout,
+Windows foreground detection via Win32; 5 unit tests) and applies the active
+mapping to the HID Monitor axis bars (with an active-profile notice), the live
+3D pose trail and the LED live preview. Raw HID reports, raw serial data,
+recorded/replayed CSV sessions and all device communication are unchanged; no
+firmware was modified or flashed. Workspace total: 130 tests (87 core + 43
+studio). The on-device `CFG` block (step 2) remains pending and needs explicit
+consent for a separate development firmware build.
+
 ### Milestone 6 — Optional firmware update helper
 
 - Detect the RP2040 bootloader drive, let the user choose a `.uf2`, show its hash and
@@ -541,6 +561,9 @@ exists yet.
 
 1. **Host-only profiles first** — axis mapping/remapping and per-application
    profiles stored on the PC in `cad-mouse-core` + GUI; no firmware risk.
+   *Done (no firmware changes): `cad-mouse-core::profiles` + Profiles (PC) tab,
+   applied to HID Monitor bars, live 3D pose trail and LED live preview; 20 new
+   unit tests (workspace total 130).*
 2. **Firmware `CFG` block** (same framing, advertised via `INFO caps`) — range
    checks, magic/version/CRC-32, load-time validation, fallback to factory
    defaults on corruption, factory-reset action, staged write with rollback.
@@ -574,8 +597,14 @@ confirmation before copying, and never auto-flash on startup/connect. Release
    published:
    <https://github.com/Ast1o465/cad-mouse-mk2-software/releases/tag/v0.4.0>,
    <https://github.com/Ast1o465/cad-mouse-mk2-software/releases/tag/v0.4.1>.
-2. With explicit user consent: implement and build Phase 1 (`CADM v1` firmware
+2. Phase 3 step 1 (host-only profiles: axis remap + per-application rules stored
+   on the PC, Profiles (PC) tab) is done on 2026-12-27 with no firmware changes,
+   no hardware access and no GUI launch required for the automated checks; the
+   workspace builds clean with 130 tests (87 core + 43 studio), clippy
+   `-D warnings` and fmt `--check`. The tab has not yet been interactively
+   inspected under `--simulate`.
+3. With explicit user consent: implement and build Phase 1 (`CADM v1` firmware
    handler behind a development flag; never auto-flash), then run the consented
    hardware session (read-only status, verified backup, confirmed restore,
-   abort/tamper leaves calibration intact). Then proceed to Phase 3 and Phase 4
-   in order.
+   abort/tamper leaves calibration intact). Then proceed with Phase 3 step 2
+   (firmware `CFG` block, release `0.5.0`) and Phase 4 in order.

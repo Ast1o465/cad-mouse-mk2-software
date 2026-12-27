@@ -11,6 +11,7 @@ use crate::calibration_view::CalibrationPanel;
 use crate::hid_worker::{HidDeviceSummary, HidEvent, HidWorker};
 use crate::led_view::LedPanel;
 use crate::pose_view::{LiveHidPose, PosePanel};
+use crate::profiles_view::ProfilesPanel;
 use crate::serial_view::SerialPanel;
 
 /// Command-line selected simulation modes.
@@ -27,6 +28,7 @@ enum Tab {
     Calibration,
     Led,
     Pose,
+    Profiles,
 }
 
 const MAX_RAW_REPORTS: usize = 200;
@@ -50,6 +52,7 @@ pub struct CadMouseStudioApp {
     calibration: CalibrationPanel,
     led: LedPanel,
     pose: PosePanel,
+    profiles: ProfilesPanel,
     simulated: bool,
     selected_tab: Tab,
     started: Instant,
@@ -82,6 +85,7 @@ impl CadMouseStudioApp {
         let calibration = CalibrationPanel::new();
         let led = LedPanel::new();
         let pose = PosePanel::new();
+        let profiles = ProfilesPanel::new();
 
         Self {
             worker,
@@ -89,6 +93,7 @@ impl CadMouseStudioApp {
             calibration,
             led,
             pose,
+            profiles,
             simulated: options.simulate_hid,
             selected_tab: if options.simulate_serial {
                 Tab::Serial
@@ -220,8 +225,8 @@ impl CadMouseStudioApp {
                 match &parsed {
                     Ok(ParsedReport::Axes(axes)) => {
                         self.axes = *axes;
-                        self.pose
-                            .push_live_sample(LiveHidPose::from_axes(axes.values()));
+                        let mapped = self.profiles.current_remap().apply_values(axes.values());
+                        self.pose.push_live_sample(LiveHidPose::from_axes(mapped));
                         self.axes_times.push_back(at);
                         prune_times(&mut self.axes_times, at);
                     }
@@ -351,6 +356,7 @@ impl CadMouseStudioApp {
     }
 
     fn render_axes(&self, ui: &mut egui::Ui) {
+        let remap = self.profiles.current_remap();
         ui.horizontal(|ui| {
             ui.heading("Axes");
             ui.label(format!(
@@ -358,8 +364,21 @@ impl CadMouseStudioApp {
                 -AXIS_LIMIT, AXIS_LIMIT
             ));
         });
+        if !remap.is_identity() {
+            ui.colored_label(
+                COLOR_WARN,
+                format!(
+                    "Host profile active (mapped axes; raw HID reports above/below stay unmodified): {}",
+                    remap.summary()
+                ),
+            );
+        }
 
-        for (index, value) in self.axes.values().into_iter().enumerate() {
+        for (index, value) in remap
+            .apply_values(self.axes.values())
+            .into_iter()
+            .enumerate()
+        {
             ui.horizontal(|ui| {
                 ui.add_sized(
                     [40.0, 20.0],
@@ -520,20 +539,28 @@ impl eframe::App for CadMouseStudioApp {
         let now = Instant::now();
         prune_times(&mut self.axes_times, now);
         prune_times(&mut self.button_times, now);
+        self.profiles.tick(now);
         self.serial.tick(now);
         self.calibration.tick(&mut self.serial);
         self.led.tick(now, &mut self.serial);
+        let mapped_axes = self
+            .profiles
+            .current_remap()
+            .apply_values(self.axes.values());
         let live_pose = self
             .connected
             .as_ref()
-            .map(|_| LiveHidPose::from_axes(self.axes.values()));
+            .map(|_| LiveHidPose::from_axes(mapped_axes));
         self.pose.tick(now, live_pose);
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let now = Instant::now();
         let inv_limit = 1.0 / f32::from(AXIS_LIMIT.max(1));
-        let vals = self.axes.values();
+        let vals = self
+            .profiles
+            .current_remap()
+            .apply_values(self.axes.values());
         let live_hid = PreviewInputs {
             x: f32::from(vals[0]) * inv_limit,
             y: -f32::from(vals[1]) * inv_limit,
@@ -556,6 +583,7 @@ impl eframe::App for CadMouseStudioApp {
                 );
                 ui.selectable_value(&mut self.selected_tab, Tab::Led, "LED Lighting");
                 ui.selectable_value(&mut self.selected_tab, Tab::Pose, "Pose & Sessions");
+                ui.selectable_value(&mut self.selected_tab, Tab::Profiles, "Profiles (PC)");
             });
             ui.separator();
 
@@ -565,6 +593,7 @@ impl eframe::App for CadMouseStudioApp {
                 Tab::Calibration => self.calibration.ui(ui, &mut self.serial),
                 Tab::Led => self.led.ui(ui, now, &mut self.serial, live_hid),
                 Tab::Pose => self.pose.ui(ui),
+                Tab::Profiles => self.profiles.ui(ui, self.axes.values()),
             }
         });
 

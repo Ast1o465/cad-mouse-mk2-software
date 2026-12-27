@@ -11,9 +11,11 @@ application for the CAD Mouse MK2.
 > framing/client/calibration helpers, serial worker router, simulated CADM device
 > and the **Device & Calibration** tab with verified backup and confirmation-gated
 > restore / fresh calibration. The protocol is specified in
-> [`PROTOCOL.md`](./PROTOCOL.md). The `CADM v1` firmware handler is **not**
-> implemented yet; it is planned for a separate development build. Later
-> milestones are planned in [`PLAN.md`](./PLAN.md).
+> [`PROTOCOL.md`](./PROTOCOL.md). Host-only input profiles (PC-side axis remap and
+> per-application rules, no firmware changes) are implemented in the
+> **Profiles (PC)** tab. The `CADM v1` firmware handler is **not** implemented
+> yet; it is planned for a separate development build. Later milestones are
+> planned in [`PLAN.md`](./PLAN.md).
 
 ## Workspace layout
 
@@ -244,6 +246,45 @@ The **Pose & Sessions** tab (**3D pose view & session analysis**, Milestone 3):
   with code `2`. `--help` prints the GUI and report-mode options.
 - All pose views, plots and reports are strictly read-only; loaded recordings and
   live HID data are never modified.
+
+The **Profiles (PC)** tab (**host-only input profiles**, Phase 3 step 1 — no
+firmware changes):
+
+- **Purpose:** remap how the studio interprets live HID report `0x01` axes
+  without touching the mouse firmware. Profiles are stored on the PC as JSON
+  (`%APPDATA%\cad-mouse-studio\profiles.json` on Windows,
+  `$XDG_CONFIG_HOME/cad-mouse-studio/profiles.json` or
+  `$HOME/.config/cad-mouse-studio/profiles.json` on Unix; override the directory
+  with `CAD_MOUSE_STUDIO_CONFIG_DIR`). The path is shown in the tab.
+- **Mapping model:** six output axes (`X, Y, Z, RX, RY, RZ`) each select one HID
+  input axis and may invert its sign. Sources form a permutation of all six
+  inputs (choosing a source swaps it with the previous owner), so no axis is
+  dropped or duplicated. Values are saturated to `i16` (for example inverting
+  `-32768`).
+- **Per-application rules:** each profile has application patterns matched
+  case-insensitively against the foreground executable name only (`*` = any
+  run, `?` = one character; for example `blender.exe` or `*.exe`). Patterns are
+  checked in profile list order and the first matching profile wins when
+  auto-switch is enabled; otherwise the manually selected profile (which is
+  also the fallback) applies. With no profile the identity mapping applies.
+  Foreground detection is implemented on Windows via Win32; on other platforms
+  the last detected application stays unavailable and profiles are selected
+  manually. The studio's own window is ignored so it does not overwrite the
+  last external foreground application.
+- **Editor:** create/duplicate/delete/reorder profiles, edit name and
+  application patterns (one per line), choose source/invert per output axis,
+  apply presets (Identity, Swap X/Y + invert Y, Invert X/Y/Z, Invert rotations,
+  Invert all), Save profiles and Reload from disk. Unsaved edits apply in memory
+  and are marked as unsaved. An invalid store (empty/duplicate names, duplicate
+  patterns, path separators or whitespace in patterns, too many profiles, wrong
+  schema version, missing active profile) is rejected before writing and leaves
+  the file untouched; saves write a sibling `.tmp` file and rename it into place.
+- **Scope/safety:** the non-identity mapping is applied only to the HID Monitor
+  axis bars (with a visible "Host profile active" note), the live 3D pose trail
+  and the LED live preview. Raw HID report bytes and the raw report list, raw
+  serial data, recorded/replayed CSV sessions and Statistics are unchanged, and
+  nothing is ever sent to the mouse. The on-device firmware `CFG` block is not
+  implemented yet.
 
 ## LED serial protocol (v1)
 

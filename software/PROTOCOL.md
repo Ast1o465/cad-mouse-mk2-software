@@ -531,6 +531,10 @@ firmware handler and explicit consent.
 ## Reserved for phase 5 (not part of v1)
 
 A small validated configuration block would use the same framing with new
+The PC-side **Profiles (PC)** tab is independent of this protocol: it stores
+host-only axis remapping and per-application rules in a local JSON file and
+sends nothing to the mouse, so it works with the unchanged firmware.
+
 `CFG ...` commands (for example `CFG STATUS`, `CFG READ`, `CFG STAGE ...`) and
 would be advertised via a new `INFO caps` token. `v1` hosts must reject or ignore
 unknown commands/capabilities; no configuration commands are implemented or

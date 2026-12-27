@@ -4,6 +4,7 @@ mod cli;
 mod hid_worker;
 mod led_view;
 mod pose_view;
+mod profiles_view;
 mod recorder;
 mod serial_view;
 mod serial_worker;
