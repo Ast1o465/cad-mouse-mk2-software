@@ -5,6 +5,7 @@
 //! can be unit-tested without a connected mouse.
 
 pub mod csv_log;
+pub mod firmware_update;
 pub mod hid;
 pub mod led;
 pub mod log;
