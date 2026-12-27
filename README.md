@@ -23,7 +23,7 @@ Fork of [`sb-ocr/cad-mouse-mk2`](https://github.com/sb-ocr/cad-mouse-mk2) combin
 | `enclosure/` | Upstream | Original Fusion 360, STEP, and STL files (spring & shell) |
 | `pcbs/` | Upstream | Original PCB sources, BOM, Gerber, and PnP files |
 | `firmware/` | **Modified** | EKF dual-core RP2040/RP2350 firmware (**`TLI493D-A1B6`**) with opt-in `DBG ON/OFF/PING` runtime stream and runtime-configurable LED controller |
-| `software/` | **New (Rust)** | **CAD Mouse Studio** workspace (`cad-mouse-core` + `cad-mouse-studio`): HID monitor, serial diagnostics, CSV replay, LED Lighting Studio, Device & Calibration (`CADM v1` host workflows), 3D pose view & session analysis, host-only input profiles |
+| `software/` | **New (Rust)** | **CAD Mouse Studio** workspace (`cad-mouse-core` + `cad-mouse-studio`): HID monitor, serial diagnostics, CSV replay, LED Lighting Studio, Device & Calibration (`CADM v1` host workflows), 3D pose view & session analysis, host-only input profiles, optional confirmed UF2 firmware update helper |
 | `NOTICE.md` | **New** | Attribution, upstream credits, and list of modified files |
 | `LICENSE` | Upstream | **CC BY-NC-SA 4.0** license (preserved intact) |
 
@@ -76,7 +76,14 @@ Written as a two-crate Rust workspace:
 - **Scope:** remapping only affects how the studio interprets live HID axes (HID Monitor bars, live 3D pose trail, LED live preview). Raw HID reports, recorded/replayed CSV sessions and the mouse firmware are never modified; the on-device `CFG` block is still planned.
 - **Editor:** create/duplicate/delete/reorder profiles, edit name, application patterns, source/invert per axis, presets, save/reload to disk; an invalid store (duplicate names or patterns, bad names, wrong schema) is rejected before writing.
 
-### 7. Hardware-Free Simulation
+### 7. Optional Firmware Update Helper (UF2, confirmation-gated)
+- **Bootloader Drive Discovery:** manual scan for mounted RP2040/RP2350 UF2 bootloader drives (directories with `INFO_UF2.TXT`); nothing is scanned or flashed on startup/connect.
+- **UF2 Validation & Metadata:** checks the UF2 block structure, contiguous block numbering and RP2040/RP2350 family ID, then shows size, block count, target range, CRC-32 and SHA-256 before anything is written.
+- **Previous Firmware Backup:** optionally pick the previously flashed `.uf2`; it is copied to a PC backup folder first without ever overwriting existing backups, and a backup failure aborts the update before the drive is touched.
+- **Explicit Confirmation:** the user prepares a plan, reviews the destination and ticks a confirmation checkbox; only then does a background worker copy the UF2 in chunks with progress and a timestamped log. On failure a partial destination file is removed; no auto-flash, ever.
+- **No hardware needed for tests:** UF2 parsing, backup, plan and copy flows are covered by automated tests on temporary folders with synthetic UF2 blocks.
+
+### 8. Hardware-Free Simulation
 You can test the full UI, graphs, statistics, CSV replay, Device & Calibration workflows, 3D pose view & session analysis, host-only profiles and the LED Lighting Studio without plugging in a mouse. The simulated serial port includes both the simulated LED firmware with live pixel feed and a simulated `CADM v1` device (36-byte calibration image, staged restores and `CAL START` emulation):
 ```bash
 cd software

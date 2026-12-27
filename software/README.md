@@ -13,9 +13,11 @@ application for the CAD Mouse MK2.
 > restore / fresh calibration. The protocol is specified in
 > [`PROTOCOL.md`](./PROTOCOL.md). Host-only input profiles (PC-side axis remap and
 > per-application rules, no firmware changes) are implemented in the
-> **Profiles (PC)** tab. The `CADM v1` firmware handler is **not** implemented
-> yet; it is planned for a separate development build. Later milestones are
-> planned in [`PLAN.md`](./PLAN.md).
+> **Profiles (PC)** tab, and the optional confirmation-gated **Firmware Update**
+> tab (UF2 validation, bootloader drive scan, previous-firmware backup, chunked
+> copy with progress/log) is implemented. The `CADM v1` firmware handler is
+> **not** implemented yet; it is planned for a separate development build.
+> Later milestones are planned in [`PLAN.md`](./PLAN.md).
 
 ## Workspace layout
 
@@ -285,6 +287,54 @@ firmware changes):
   serial data, recorded/replayed CSV sessions and Statistics are unchanged, and
   nothing is ever sent to the mouse. The on-device firmware `CFG` block is not
   implemented yet.
+
+The **Firmware Update** tab (**optional UF2 update helper**, Milestone 6 /
+Phase 4):
+
+- **Manual drive scan:** *Scan for bootloader drives* enumerates mounted
+  RP2040/RP2350 UF2 bootloader drives by looking for `INFO_UF2.TXT` at the drive
+  root (Windows drive letters; usual removable mount points on Linux/macOS;
+  `CAD_MOUSE_UF2_ROOTS` overrides the candidate roots with a platform path
+  list). Nothing is scanned, written or flashed when the app starts or connects.
+  Put the mouse into bootloader mode (hold BOOTSEL while connecting/resetting)
+  and scan explicitly.
+- **UF2 inspection:** enter the `.uf2` path and press *Inspect UF2*. The file
+  must be non-empty, at most 16 MiB, a multiple of 512 bytes, have valid
+  UF2 start/end magics, valid payload sizes (`1..=476`), sequential block
+  numbers matching the declared block count, consistent family IDs and only
+  RP2040 (`0xE48BFF56`), RP2350 ARM Secure (`0xE48BFF59`) or RP2350 RISC-V
+  (`0xE48BFF5A`) family IDs (files without a family flag are accepted with an
+  "unknown" family). The tab shows size, block count, target range, CRC-32 and
+  SHA-256.
+- **Previous firmware backup (optional):** select a previously flashed `.uf2`
+  and a backup folder (default `firmware_backups`). The previous firmware is
+  copied into that folder with `create_new` before the new image is written;
+  existing backups are never overwritten (a numeric suffix is added instead).
+  If the backup fails, the update is aborted before the bootloader drive is
+  touched. With no previous firmware selected, no backup is made.
+- **Plan & explicit confirmation:** *Prepare update plan* validates the drive
+  again (must still contain `INFO_UF2.TXT`), refuses to overwrite an existing
+  destination file, re-inspects the UF2 and shows source, destination, SHA-256
+  and the planned backup path. Writing is enabled only after ticking the
+  confirmation checkbox and pressing *Write UF2 to bootloader*; changing any
+  path or drive selection clears the plan and the checkbox. The worker
+  re-checks the drive, destination and source SHA-256 immediately before
+  copying and refuses if the source changed after planning.
+- **Progress, log and failure handling:** the copy runs in a background thread
+  in 16 KiB chunks with a progress bar, byte counters and a timestamped log.
+  After writing, the destination is read back and compared when still present;
+  if the bootloader drive disappears right after the write (expected reboot) it
+  is reported as "read-back not possible" instead of a failure. On write or
+  verification failure the partial destination file is removed and the error is
+  logged. A successful write clears the plan and resets the confirmation
+  checkbox; a new update requires a fresh confirmation.
+- **Scope:** only a user-chosen UF2 is copied to a user-chosen bootloader drive.
+  The helper does not reset the mouse, does not talk to the serial/CADM
+  protocols, never auto-flashes, and leaves normal HID operation untouched.
+  Tests cover synthetic UF2 validation, drive detection, non-overwriting
+  backups, plan rejection, unconfirmed refusal, and worker-based confirmed copy
+  with progress and logs on temporary folders (no real bootloader drive
+  needed). A real hardware bootloader copy has not been performed yet.
 
 ## LED serial protocol (v1)
 

@@ -44,6 +44,8 @@ cad-mouse-core
   pose-session extraction, summary statistics and Markdown report
   statistics helpers (mean, stddev, drift, RMS)
   host-only input profiles (six-axis remap, per-application wildcard rules, JSON store)
+  optional firmware update helpers (UF2 structure/family validation, SHA-256,
+  bootloader drive discovery, non-overwriting backup, confirmed chunked copy)
 
 cad-mouse-studio
   eframe/egui desktop UI
@@ -55,6 +57,8 @@ cad-mouse-studio
   Device & Calibration tab (CADM v1 status, verified backup, preview/diff,
   confirmation-gated restore and CAL START; serial worker router + simulated device)
   Profiles (PC) tab (host-only remap editor, application rules, live mapped axes)
+  Firmware Update tab (UF2 validation, bootloader drive scan, previous-firmware
+  backup, explicit confirmation, background chunked copy with progress/log)
   headless report CLI (--report / --compare / --out)
 ```
 
@@ -429,6 +433,26 @@ consent for a separate development firmware build.
 **Acceptance:** update flow is user-initiated, copy errors are reported, and normal
 HID operation is unaffected when unused.
 
+**Status notes (Phase 4, done on the PC side, no firmware changes):**
+`cad-mouse-core::firmware_update` implements pure-Rust SHA-256, strict UF2 block
+validation (512-byte blocks, start/end magics, payload sizes, sequential block
+numbers/count, consistent RP2040/RP2350 family IDs, 16 MiB cap), `INFO_UF2.TXT`
+bootloader drive discovery (Windows drive letters, Unix mount points,
+`CAD_MOUSE_UF2_ROOTS` override), non-overwriting previous-firmware backups,
+`plan_update` (validates drive, destination, previous file) and
+`execute_update` (refuses without `confirmed = true`, re-checks drive,
+destination and source SHA-256, backs up first, copies in 16 KiB chunks with
+progress, verifies read-back when the drive is still present, removes partial
+files on failure); 12 unit tests. `cad-mouse-studio` adds the **Firmware
+Update** tab (`update_view.rs`): manual drive scan, UF2 inspect metadata
+(size, blocks, family, target range, CRC-32, SHA-256), optional previous
+firmware backup folder, plan preview, explicit confirmation checkbox,
+background worker with progress bar, timestamped log and error handling; 7 unit
+tests including worker-based confirmed copy and unconfirmed refusal on
+temporary folders. Workspace total: 149 tests (99 core + 50 studio). No real
+bootloader drive was written to and no firmware was modified or flashed; the
+workspace version is bumped to `0.6.0`.
+
 ## Forward development roadmap
 
 Baseline (2026-12-24, before the `v0.3.0` release): the host side of Milestones 3
@@ -579,6 +603,12 @@ its hash, keep a backup copy of the previous firmware, require explicit
 confirmation before copying, and never auto-flash on startup/connect. Release
 `0.6.0`.
 
+*Status 2026-12-27: implemented on the PC side (core `firmware_update` + studio
+**Firmware Update** tab, 19 new tests, workspace total 149) with no firmware
+changes and no hardware access. Automated tests run on temporary folders with
+synthetic UF2 blocks; a real bootloader copy and interactive GUI inspection
+remain pending explicit user go-ahead. Workspace version bumped to `0.6.0`.*
+
 ### Phase 5 — Hardening and maintenance (ongoing)
 
 - Add a CI workflow running `cargo test --workspace`, clippy and fmt checks on
@@ -598,13 +628,16 @@ confirmation before copying, and never auto-flash on startup/connect. Release
    <https://github.com/Ast1o465/cad-mouse-mk2-software/releases/tag/v0.4.0>,
    <https://github.com/Ast1o465/cad-mouse-mk2-software/releases/tag/v0.4.1>.
 2. Phase 3 step 1 (host-only profiles: axis remap + per-application rules stored
-   on the PC, Profiles (PC) tab) is done on 2026-12-27 with no firmware changes,
-   no hardware access and no GUI launch required for the automated checks; the
-   workspace builds clean with 130 tests (87 core + 43 studio), clippy
-   `-D warnings` and fmt `--check`. The tab has not yet been interactively
-   inspected under `--simulate`.
+   on the PC, Profiles (PC) tab) and Phase 4 (optional UF2 update helper:
+   core `firmware_update` + Firmware Update tab, release `0.6.0` version bump)
+   are done on 2026-12-27 with no firmware changes, no hardware access and no
+   GUI launch required for the automated checks; the workspace builds clean
+   with 149 tests (99 core + 50 studio), clippy `-D warnings` and fmt
+   `--check`. Neither tab has yet been interactively inspected under
+   `--simulate`, and no real bootloader drive was written.
 3. With explicit user consent: implement and build Phase 1 (`CADM v1` firmware
    handler behind a development flag; never auto-flash), then run the consented
    hardware session (read-only status, verified backup, confirmed restore,
    abort/tamper leaves calibration intact). Then proceed with Phase 3 step 2
-   (firmware `CFG` block, release `0.5.0`) and Phase 4 in order.
+   (firmware `CFG` block, release `0.5.0`), Phase 5 CI/soak hardening, and
+   interactive acceptance of the Profiles and Firmware Update tabs.
