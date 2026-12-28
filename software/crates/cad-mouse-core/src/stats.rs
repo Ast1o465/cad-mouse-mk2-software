@@ -24,13 +24,19 @@ impl WindowStats {
     ///
     /// Non-finite values are ignored. Returns `None` if no finite sample is
     /// present, and a zero-variance entry with `count == 1` for one sample.
+    ///
+    /// The computation scales values by their maximum absolute value before
+    /// summing, so extreme but finite inputs (for example `f64::MAX`) do not
+    /// overflow to `inf`/`NaN`. Derived quantities that are not representable
+    /// (such as `max - min` for `-f64::MAX..f64::MAX`) saturate to
+    /// `±f64::MAX`.
     pub fn from_samples(samples: &[f64]) -> Option<Self> {
         let mut count = 0usize;
-        let mut sum = 0.0f64;
         let mut min = f64::INFINITY;
         let mut max = f64::NEG_INFINITY;
         let mut first = None;
         let mut last = 0.0f64;
+        let mut max_abs = 0.0f64;
 
         for &value in samples {
             if !value.is_finite() {
@@ -41,36 +47,61 @@ impl WindowStats {
             }
             last = value;
             count += 1;
-            sum += value;
             min = min.min(value);
             max = max.max(value);
+            max_abs = max_abs.max(value.abs());
         }
 
         if count == 0 {
             return None;
         }
 
-        let mean = sum / count as f64;
-        let variance = samples
-            .iter()
-            .copied()
-            .filter(|value| value.is_finite())
-            .map(|value| {
-                let delta = value - mean;
-                delta * delta
-            })
-            .sum::<f64>()
-            / count as f64;
+        let (mean, std_dev) = if max_abs == 0.0 {
+            (0.0, 0.0)
+        } else {
+            // Normalised values are all within [-1, 1], so the sums and
+            // squared deviations cannot overflow.
+            let mut scaled_sum = 0.0f64;
+            for &value in samples {
+                if value.is_finite() {
+                    scaled_sum += value / max_abs;
+                }
+            }
+            let mean_scaled = scaled_sum / count as f64;
+            let mean = (mean_scaled * max_abs).clamp(min, max);
+            let mut scaled_variance = 0.0f64;
+            for &value in samples {
+                if value.is_finite() {
+                    let delta = value / max_abs - mean_scaled;
+                    scaled_variance += delta * delta;
+                }
+            }
+            let std_dev = ((scaled_variance / count as f64).sqrt() * max_abs).min(f64::MAX);
+            (mean, std_dev)
+        };
 
         Some(Self {
             count,
             mean,
-            std_dev: variance.sqrt(),
+            std_dev,
             min,
             max,
-            peak_to_peak: max - min,
-            drift: last - first.unwrap_or(last),
+            peak_to_peak: saturating_difference(max, min),
+            drift: saturating_difference(last, first.unwrap_or(last)),
         })
+    }
+}
+
+/// Computes `left - right` for finite operands, saturating to `±f64::MAX`
+/// instead of overflowing to infinity.
+fn saturating_difference(left: f64, right: f64) -> f64 {
+    let difference = left - right;
+    if difference.is_finite() {
+        difference
+    } else if difference.is_sign_positive() {
+        f64::MAX
+    } else {
+        -f64::MAX
     }
 }
 
@@ -115,6 +146,36 @@ mod tests {
         assert_eq!(stats.mean, 3.0);
         assert_eq!(stats.peak_to_peak, 2.0);
         assert_eq!(stats.drift, 2.0);
+    }
+
+    #[test]
+    fn extreme_finite_samples_stay_finite() {
+        let stats = WindowStats::from_samples(&[f64::MAX, f64::MAX]).expect("stats");
+        assert_eq!(stats.mean, f64::MAX);
+        assert_eq!(stats.std_dev, 0.0);
+        assert_eq!(stats.peak_to_peak, 0.0);
+        assert_eq!(stats.drift, 0.0);
+
+        let stats = WindowStats::from_samples(&[-f64::MAX, f64::MAX]).expect("stats");
+        assert!(stats.mean.is_finite());
+        assert_eq!(stats.std_dev, f64::MAX);
+        assert_eq!(stats.peak_to_peak, f64::MAX);
+        assert_eq!(stats.drift, f64::MAX);
+
+        let stats = WindowStats::from_samples(&[f64::MAX, -f64::MAX, 0.0, f64::MIN_POSITIVE])
+            .expect("stats");
+        for value in [
+            stats.mean,
+            stats.std_dev,
+            stats.min,
+            stats.max,
+            stats.peak_to_peak,
+            stats.drift,
+        ] {
+            assert!(value.is_finite(), "non-finite statistic: {stats:?}");
+        }
+        assert_eq!(stats.drift, -f64::MAX);
+        assert_eq!(stats.peak_to_peak, f64::MAX);
     }
 
     #[test]

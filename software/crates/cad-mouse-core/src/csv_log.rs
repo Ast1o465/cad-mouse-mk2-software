@@ -159,6 +159,7 @@ pub fn read_records_csv_with_limits(
     }
 
     let mut records = Vec::new();
+    let mut last_time: Option<f64> = None;
     for (index, result) in reader.records().enumerate() {
         let row_number = index as u64 + 2;
         if records.len() >= limits.max_records {
@@ -185,6 +186,17 @@ pub fn read_records_csv_with_limits(
                 reason: "time_s is not finite".to_owned(),
             });
         }
+        if let Some(previous) = last_time
+            && time_s < previous
+        {
+            return Err(CsvLogError::InvalidRow {
+                row: row_number,
+                reason: format!(
+                    "time_s {time_s} goes backwards (previous record was {previous}); replay requires non-decreasing timestamps"
+                ),
+            });
+        }
+        last_time = Some(time_s);
 
         let kind = row[1].trim();
         let raw_cell = &row[HEADER.len() - 1];
@@ -250,18 +262,20 @@ fn event_from_row(kind: &str, values: &[f32], raw: &str) -> Result<LogEvent, Str
             .map_err(|_| format!("expected {N} values, got {}", values.len()))
     }
 
-    match kind {
-        "raw_sensors" => Ok(LogEvent::RawSensors(array(values)?)),
-        "temperatures" => Ok(LogEvent::Temperatures(array(values)?)),
-        "estimated_state" => Ok(LogEvent::EstimatedState(array(values)?)),
-        "position" => Ok(LogEvent::Position(array(values)?)),
-        "orientation" => Ok(LogEvent::Orientation(array(values)?)),
-        "velocity" => Ok(LogEvent::Velocity(array(values)?)),
-        "angular_velocity" => Ok(LogEvent::AngularVelocity(array(values)?)),
-        _ if !values.is_empty() => Err(format!(
-            "kind '{kind}' must not have numeric values, got {}",
-            values.len()
-        )),
+    let event = match kind {
+        "raw_sensors" => LogEvent::RawSensors(array(values)?),
+        "temperatures" => LogEvent::Temperatures(array(values)?),
+        "estimated_state" => LogEvent::EstimatedState(array(values)?),
+        "position" => LogEvent::Position(array(values)?),
+        "orientation" => LogEvent::Orientation(array(values)?),
+        "velocity" => LogEvent::Velocity(array(values)?),
+        "angular_velocity" => LogEvent::AngularVelocity(array(values)?),
+        _ if !values.is_empty() => {
+            return Err(format!(
+                "kind '{kind}' must not have numeric values, got {}",
+                values.len()
+            ));
+        }
         "debug_stream"
         | "state_header"
         | "calibration_samples"
@@ -271,9 +285,19 @@ fn event_from_row(kind: &str, values: &[f32], raw: &str) -> Result<LogEvent, Str
         | "calibration_failed"
         | "led"
         | "malformed"
-        | "other" => Ok(parse_log_line(raw)),
-        other => Err(format!("unknown record kind '{other}'")),
-    }
+        | "other" => {
+            let parsed = parse_log_line(raw);
+            let actual = parsed.kind_name();
+            if actual != kind {
+                return Err(format!(
+                    "raw_line parses as kind '{actual}', but the row declares kind '{kind}'"
+                ));
+            }
+            parsed
+        }
+        other => return Err(format!("unknown record kind '{other}'")),
+    };
+    Ok(event)
 }
 
 #[cfg(test)]
@@ -291,7 +315,7 @@ mod tests {
             LogRecord::from_raw(0.1, "Sensor Temperatures (C): 25.125, 26.500, -3.250"),
             LogRecord::from_raw(0.2, "State with, comma and \"quotes\""),
             LogRecord::from_raw(0.25, "Debug stream: ON"),
-            LogRecord::from_raw(0.4, "Estimated State:"),
+            LogRecord::from_raw(0.3, "Estimated State:"),
             LogRecord {
                 time_s: 1.0 / 3.0,
                 event: LogEvent::EstimatedState([
@@ -400,6 +424,49 @@ mod tests {
         let path = temp_csv_path("bad_count");
         std::fs::write(&path, csv_text(&row)).expect("write bad CSV");
         let error = read_records_csv(&path).expect_err("should reject wrong value count");
+        std::fs::remove_file(&path).ok();
+        assert!(matches!(error, CsvLogError::InvalidRow { row: 2, .. }));
+    }
+
+    #[test]
+    fn rejects_backwards_timestamps_and_mismatched_kind() {
+        let header = HEADER.join(",");
+        let mut backwards = String::new();
+        backwards.push_str(&header);
+        backwards.push('\n');
+        backwards.push_str("2.0,other,,,,,,,,,,,,,Some line\n");
+        backwards.push_str("1.0,other,,,,,,,,,,,,,Another line\n");
+        let path = temp_csv_path("backwards_time");
+        std::fs::write(&path, backwards).expect("write CSV");
+        let error = read_records_csv(&path).expect_err("backwards time must be rejected");
+        std::fs::remove_file(&path).ok();
+        assert!(matches!(error, CsvLogError::InvalidRow { row: 3, .. }));
+
+        // Equal timestamps are allowed (several lines can share a timestamp).
+        let equal =
+            format!("{header}\n1.0,other,,,,,,,,,,,,,First\n1.0,other,,,,,,,,,,,,,Second\n");
+        let path = temp_csv_path("equal_time");
+        std::fs::write(&path, equal).expect("write CSV");
+        let records = read_records_csv(&path).expect("equal times accepted");
+        std::fs::remove_file(&path).ok();
+        assert_eq!(records.len(), 2);
+
+        // A row whose raw_line parses as a different kind is rejected.
+        let mismatched =
+            format!("{header}\n1.0,other,,,,,,,,,,,,,\"Position (x, y, z): 1, 2, 3\"\n");
+        let path = temp_csv_path("mismatched_kind");
+        std::fs::write(&path, mismatched).expect("write CSV");
+        let error = read_records_csv(&path).expect_err("kind mismatch must be rejected");
+        std::fs::remove_file(&path).ok();
+        assert!(
+            matches!(error, CsvLogError::InvalidRow { row: 2, .. }),
+            "{error}"
+        );
+
+        let unknown = format!("{header}\n1.0,unknown_kind,,,,,,,,,,,,,raw\n");
+        let path = temp_csv_path("unknown_kind");
+        std::fs::write(&path, unknown).expect("write CSV");
+        let error = read_records_csv(&path).expect_err("unknown kind must be rejected");
         std::fs::remove_file(&path).ok();
         assert!(matches!(error, CsvLogError::InvalidRow { row: 2, .. }));
     }

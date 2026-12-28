@@ -109,14 +109,17 @@ The **Serial & Graphs** tab:
   temperatures of the three hall sensors and estimated state), using a non-blocking
   send buffer so the control loop and calibration are not disturbed;
 - computes window statistics (mean, standard deviation, peak-to-peak range and drift)
-  for the selected 5/10/30 s window;
+  for the selected 5/10/30 s window; values are scaled by their maximum magnitude
+  before summation so extreme finite inputs cannot overflow or produce `NaN`;
 - records every received line to a streaming CSV (`time_s,kind,v0..v11,raw_line` under
   `recordings/` by default) and loads recorded CSV files back for timed replay with
   pause/resume. Recording stops asynchronously (the writer drains, flushes and reports
   its summary on a later UI tick, never blocking the UI thread on join), and replay CSV
   loading/parsing also runs on a background thread with safety limits (64 MiB file,
   1,000,000 rows, 64 KiB per raw line) so the UI stays responsive and oversized files
-  are rejected with a clear error;
+  are rejected with a clear error. Replay loading rejects backwards timestamps and rows
+  whose `raw_line` does not match the declared `kind`; playback shortens inter-record
+  gaps longer than 2 s to 2 s so idle periods in a recording do not stall the replay;
 - shows a clear hint when connected but no sample lines arrive (for example if the
   board still runs an older firmware without the `DBG ON/OFF` runtime stream; all
   compile-time `DEBUG_*` switches in `firmware/include/config.h` remain `0`).

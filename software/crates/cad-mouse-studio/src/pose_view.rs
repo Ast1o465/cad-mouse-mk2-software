@@ -1245,7 +1245,7 @@ mod tests {
             vec!["time_s,kind,v0,v1,v2,v3,v4,v5,v6,v7,v8,v9,v10,v11,raw_line".to_owned()];
         lines.extend(pose_rows("10.000", [1.0, 2.0, 3.0], [4.0, 5.0, 6.0]));
         lines.extend(pose_rows("10.100", [2.0, 3.0, 4.0], [5.0, 6.0, 7.0]));
-        let mut other = vec!["10.150".to_owned(), "other".to_owned()];
+        let mut other = vec!["10.150".to_owned(), "debug_stream".to_owned()];
         other.extend(vec![String::new(); 12]);
         other.push("\"Debug stream: ON\"".to_owned());
         lines.push(other.join(","));

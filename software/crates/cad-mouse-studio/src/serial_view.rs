@@ -107,10 +107,43 @@ struct ReplayLoad {
     rx: Receiver<Result<Vec<LogRecord>, String>>,
 }
 
+/// Longest pause reproduced between consecutive replayed records. Larger
+/// timestamp gaps are shortened so a recording with idle periods does not
+/// appear frozen during replay.
+const MAX_REPLAY_GAP_SECS: f64 = 2.0;
+
+/// Builds the playback timeline for records, starting at 0 and clamping each
+/// inter-record delta to `0..=MAX_REPLAY_GAP_SECS`. Non-monotonic timestamps
+/// are already rejected by the CSV reader; this clamp also guards records
+/// constructed in memory.
+fn replay_timeline(records: &[LogRecord]) -> Vec<f64> {
+    let mut timeline = Vec::with_capacity(records.len());
+    let mut current = 0.0f64;
+    let mut previous = records.first().map(|record| record.time_s);
+    for (index, record) in records.iter().enumerate() {
+        if index == 0 {
+            timeline.push(0.0);
+            continue;
+        }
+        let previous_time = previous.unwrap_or(record.time_s);
+        let delta = record.time_s - previous_time;
+        let delta = if delta.is_finite() && delta > 0.0 {
+            delta.min(MAX_REPLAY_GAP_SECS)
+        } else {
+            0.0
+        };
+        current += delta;
+        timeline.push(current);
+        previous = Some(record.time_s);
+    }
+    timeline
+}
+
 struct ReplayState {
     records: Vec<LogRecord>,
+    /// Playback time for each record in seconds from the first record.
+    timeline: Vec<f64>,
     next_index: usize,
-    base_time: f64,
     started: Instant,
     offset: f64,
     playing: bool,
@@ -127,10 +160,7 @@ impl ReplayState {
     }
 
     fn last_time(&self) -> f64 {
-        self.records
-            .last()
-            .map(|record| (record.time_s - self.base_time).max(0.0))
-            .unwrap_or(0.0)
+        self.timeline.last().copied().unwrap_or(0.0)
     }
 
     fn toggle(&mut self, now: Instant) {
@@ -601,12 +631,13 @@ impl SerialPanel {
 
         let position = replay.position(now);
         let mut due: Vec<(f64, LogRecord)> = Vec::new();
-        while let Some(record) = replay.records.get(replay.next_index) {
-            let t = (record.time_s - replay.base_time).max(0.0);
+        while let Some(&t) = replay.timeline.get(replay.next_index) {
             if t > position {
                 break;
             }
-            due.push((t, record.clone()));
+            if let Some(record) = replay.records.get(replay.next_index) {
+                due.push((t, record.clone()));
+            }
             replay.next_index += 1;
         }
 
@@ -781,12 +812,12 @@ impl SerialPanel {
                 self.debug_stream_requested = false;
                 self.debug_stream_ack = None;
                 self.reset_data();
-                let base_time = records[0].time_s;
+                let timeline = replay_timeline(&records);
                 let total = records.len();
                 self.replay = Some(ReplayState {
                     records,
+                    timeline,
                     next_index: 0,
-                    base_time,
                     started: now,
                     offset: 0.0,
                     playing: true,
@@ -1531,6 +1562,44 @@ mod tests {
         let replay = panel.replay.as_ref().expect("replay active");
         assert_eq!(replay.records, records);
         assert_eq!(replay.path, path);
+
+        drop(panel);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn replay_shortens_large_timestamp_gaps_and_finishes_quickly() {
+        let dir = temp_dir("replay_gap");
+        let path = dir.join("gap.csv");
+        let records = vec![
+            LogRecord::from_raw(10.0, "Debug stream: ON"),
+            LogRecord::from_raw(10.5, "Debug stream: OFF"),
+            LogRecord::from_raw(5_000.0, "Debug stream: ON"),
+        ];
+        let timeline = replay_timeline(&records);
+        assert_eq!(timeline, vec![0.0, 0.5, 2.5]);
+        write_records_csv(&path, &records).expect("write CSV");
+
+        let ctx = egui::Context::default();
+        let mut panel = SerialPanel::new(&ctx, true);
+        panel.replay_path = path.display().to_string();
+        panel.start_replay();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        pump_until(&mut panel, deadline, |panel| panel.replay.is_some());
+        {
+            let replay = panel.replay.as_mut().expect("replay active");
+            assert_eq!(replay.last_time(), 2.5);
+            // Simulate the replay having been running for 10 seconds; the
+            // 5000 s CSV gap must not keep the last record pending.
+            replay.started = Instant::now() - Duration::from_secs(10);
+        }
+        panel.tick(Instant::now());
+        let replay = panel.replay.as_ref().expect("replay active");
+        assert!(!replay.playing);
+        assert_eq!(replay.next_index, 3);
+        assert_eq!(replay.last_time(), 2.5);
+        assert_eq!(panel.total_lines, 3);
+        assert_eq!(panel.last_sample_time, 2.5);
 
         drop(panel);
         let _ = std::fs::remove_dir_all(&dir);
