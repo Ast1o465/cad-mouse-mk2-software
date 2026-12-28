@@ -97,8 +97,18 @@ pub enum LineOutcome {
     /// Line started with `CADM ` but failed frame validation (bad checksum,
     /// unsupported version, malformed spacing, ...). Pending request is kept.
     InvalidFrame(ProtocolError),
-    /// Reply matched our sequence number but was unusable (malformed fields or
-    /// wrong command name). The pending slot is cleared.
+    /// Reply matched our sequence number but arrived at or after its deadline.
+    /// The pending slot is cleared; the caller should report a timeout.
+    LateReply {
+        /// The request whose reply was too late.
+        request: PendingRequest,
+        /// Reply kind that arrived too late.
+        kind: MessageKind,
+        /// Error code when the late reply was `ERR`.
+        code: Option<String>,
+    },
+    /// Protocol violation (device sent a command frame or an unusable matched
+    /// reply). The pending slot is always cleared.
     ProtocolViolation(String),
 }
 
@@ -218,7 +228,7 @@ impl ProtocolClient {
     ///
     /// Lines that do not start with `CADM ` are ignored so debug-log and LED
     /// output can share the same serial stream.
-    pub fn handle_line(&mut self, line: &str, _now_ms: u64) -> LineOutcome {
+    pub fn handle_line(&mut self, line: &str, now_ms: u64) -> LineOutcome {
         let trimmed = line.trim_end_matches(['\r', '\n']);
         if !trimmed.starts_with("CADM ") {
             return LineOutcome::Ignored;
@@ -228,10 +238,13 @@ impl ProtocolClient {
             Err(error) => return LineOutcome::InvalidFrame(error),
         };
         match message.kind {
-            MessageKind::Command => LineOutcome::ProtocolViolation(format!(
-                "device sent a command frame (seq {})",
-                message.seq
-            )),
+            MessageKind::Command => {
+                self.pending = None;
+                LineOutcome::ProtocolViolation(format!(
+                    "device sent a command frame (seq {})",
+                    message.seq
+                ))
+            }
             MessageKind::Error => {
                 let (code, detail) = message.error_details().unwrap_or(("", ""));
                 let code = code.to_owned();
@@ -243,41 +256,53 @@ impl ProtocolClient {
                         detail,
                     });
                 }
-                let matched = self
+                let Some(deadline_ms) = self
                     .pending
                     .as_ref()
-                    .is_some_and(|pending| pending.seq == message.seq);
-                if matched {
-                    self.pending = None;
-                    LineOutcome::DeviceError(DeviceError {
-                        seq: message.seq,
-                        code,
-                        detail,
-                    })
-                } else {
-                    LineOutcome::UnexpectedReply {
+                    .filter(|pending| pending.seq == message.seq)
+                    .map(|pending| pending.deadline_ms)
+                else {
+                    return LineOutcome::UnexpectedReply {
                         seq: message.seq,
                         kind: MessageKind::Error,
                         code: Some(code),
-                    }
+                    };
+                };
+                let request = self.pending.take().expect("matched pending request");
+                if now_ms >= deadline_ms {
+                    return LineOutcome::LateReply {
+                        request,
+                        kind: MessageKind::Error,
+                        code: Some(code),
+                    };
                 }
+                LineOutcome::DeviceError(DeviceError {
+                    seq: message.seq,
+                    code,
+                    detail,
+                })
             }
             MessageKind::Ok => {
-                let Some(pending) = &self.pending else {
+                let Some((deadline_ms, expected_name)) = self
+                    .pending
+                    .as_ref()
+                    .filter(|pending| pending.seq == message.seq)
+                    .map(|pending| (pending.deadline_ms, pending.command.name()))
+                else {
                     return LineOutcome::UnexpectedReply {
                         seq: message.seq,
                         kind: MessageKind::Ok,
                         code: None,
                     };
                 };
-                if pending.seq != message.seq {
-                    return LineOutcome::UnexpectedReply {
-                        seq: message.seq,
+                if now_ms >= deadline_ms {
+                    let request = self.pending.take().expect("matched pending request");
+                    return LineOutcome::LateReply {
+                        request,
                         kind: MessageKind::Ok,
                         code: None,
                     };
                 }
-                let expected_name = pending.command.name();
                 let fields_text = match strip_reply_name(&message.body, expected_name) {
                     Some(text) => text,
                     None => {
@@ -820,6 +845,54 @@ mod tests {
             LineOutcome::ProtocolViolation(_)
         ));
         assert!(client.pending().is_none());
+
+        // A device-sent command frame is a protocol violation and also clears
+        // the pending slot, so the client cannot stay busy until timeout.
+        let request = client.begin(&Command::Status, 10).expect("status");
+        let command_frame = encode_request(request.seq, &Command::Ping).unwrap();
+        assert!(matches!(
+            client.handle_line(&command_frame, 11),
+            LineOutcome::ProtocolViolation(_)
+        ));
+        assert!(client.pending().is_none());
+    }
+
+    #[test]
+    fn replies_at_or_after_deadline_are_rejected_as_late() {
+        let mut client = ProtocolClient::new();
+        let request = client.begin(&Command::Ping, 1_000).expect("ping");
+        let late_ok = encode_ok(request.seq, "PING").unwrap();
+        match client.handle_line(&late_ok, 1_000 + REPLY_TIMEOUT_MS) {
+            LineOutcome::LateReply {
+                request: late,
+                kind: MessageKind::Ok,
+                code: None,
+            } => {
+                assert_eq!(late.seq, request.seq);
+                assert_eq!(late.command, Command::Ping);
+            }
+            other => panic!("unexpected outcome: {other:?}"),
+        }
+        assert!(client.pending().is_none());
+
+        let request = client.begin(&Command::Info, 2_000).expect("info");
+        let late_err = encode_error(request.seq, "busy", "still calibrating").unwrap();
+        match client.handle_line(&late_err, 2_000 + REPLY_TIMEOUT_MS + 1) {
+            LineOutcome::LateReply {
+                request: late,
+                kind: MessageKind::Error,
+                code: Some(code),
+            } => {
+                assert_eq!(late.seq, request.seq);
+                assert_eq!(late.command, Command::Info);
+                assert_eq!(code, "busy");
+            }
+            other => panic!("unexpected outcome: {other:?}"),
+        }
+        assert!(client.pending().is_none());
+        // The client is immediately reusable after a late reply.
+        let next = client.begin(&Command::Ping, 3_000).expect("next ping");
+        assert_eq!(next.seq, 3);
     }
 
     #[test]

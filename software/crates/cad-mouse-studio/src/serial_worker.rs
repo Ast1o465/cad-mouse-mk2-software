@@ -356,6 +356,13 @@ impl CadmRouter {
             LineOutcome::UnexpectedReply { seq, kind, code } => {
                 Some(CadmEvent::UnexpectedReply { seq, kind, code })
             }
+            LineOutcome::LateReply { request, .. } => {
+                let started = self.pending_started_ms.take().unwrap_or(now_ms);
+                Some(CadmEvent::Timeout {
+                    request,
+                    elapsed_ms: elapsed_ms(started, now_ms),
+                })
+            }
             LineOutcome::ProtocolViolation(message) => {
                 self.pending_started_ms = None;
                 Some(CadmEvent::ProtocolViolation(message))
@@ -2846,6 +2853,47 @@ mod tests {
             other => panic!("expected cancellation, got {other:?}"),
         }
         assert!(router.cancel("again").is_none());
+    }
+
+    #[test]
+    fn cadm_router_rejects_late_replies_and_clears_pending_on_protocol_violation() {
+        let mut router = CadmRouter::new();
+        let outgoing = router
+            .queue(CadmRequest::Read(Command::Status), 1_000)
+            .expect("queued");
+        let late = encode_ok(outgoing.seq, "STATUS state=idle").expect("encode late ok");
+        match router.handle_line(&late, 1_000 + REPLY_TIMEOUT_MS) {
+            Some(CadmEvent::Timeout {
+                request,
+                elapsed_ms,
+            }) => {
+                assert_eq!(request.seq, outgoing.seq);
+                assert_eq!(request.command, Command::Status);
+                assert_eq!(elapsed_ms, REPLY_TIMEOUT_MS as u32);
+            }
+            other => panic!("expected timeout for late reply, got {other:?}"),
+        }
+        assert!(
+            router
+                .queue(CadmRequest::Read(Command::Ping), 2_000)
+                .is_ok(),
+            "late reply must free the pending slot"
+        );
+
+        let command_frame =
+            cad_mouse_core::proto::encode_request(9, &Command::Ping).expect("encode command");
+        match router.handle_line(&command_frame, 2_010) {
+            Some(CadmEvent::ProtocolViolation(message)) => {
+                assert!(message.contains("command frame"), "{message}");
+            }
+            other => panic!("expected protocol violation, got {other:?}"),
+        }
+        assert!(
+            router
+                .queue(CadmRequest::Read(Command::Ping), 2_020)
+                .is_ok(),
+            "protocol violation must free the pending slot"
+        );
     }
 
     #[test]

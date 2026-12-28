@@ -361,18 +361,23 @@ request/reply state machine on top of the frame model:
 - One request may be in flight at a time; sequence numbers start at `1`, wrap
   from `65535` to `1` and never use `0`. `REPLY_TIMEOUT_MS = 500`; the caller
   polls `poll_timeout(now_ms)` to learn when a request expired.
-- `handle_line` ignores non-`CADM` lines (debug log, `LED ...`), validates frames,
-  matches `OK`/`ERR` replies by sequence number and requested command name, keeps
-  the pending request on corrupt/sequence-0 frames, and clears it on a matched
-  reply, matched error, protocol violation or timeout.
+- `handle_line(line, now_ms)` ignores non-`CADM` lines (debug log, `LED ...`),
+  validates frames, matches `OK`/`ERR` replies by sequence number and requested
+  command name, and keeps the pending request on corrupt/sequence-0 frames. A
+  matched reply that arrives at or after its `deadline_ms` is classified as
+  `LateReply` (the pending slot is cleared and the serial worker reports a
+  timeout), so a late answer can never resolve an expired request. The pending
+  slot is also cleared when the device sends a `Command` frame
+  (`ProtocolViolation`).
 - Typed parsers `parse_info`, `parse_status`, `parse_cal_status` (including
   optional last-run statistics) and `parse_cal_read` validate the documented
   reply fields and `CAL READ` chunk bounds.
 
-Its 8 unit tests drive a mock device over encoded request/reply frames (read-only
+Its 9 unit tests drive a mock device over encoded request/reply frames (read-only
 exchange with interleaved log lines, mutating-command gate, error/timeout/stale/
-corrupt-reply classification, sequence wrap, protocol violations, and all typed
-parsers including malformed-field rejection). The module performs no I/O; the
+corrupt-reply classification, late replies at the deadline, sequence wrap,
+protocol violations such as a device-sent command frame, and all typed parsers
+including malformed-field rejection). The module performs no I/O; the
 serial worker drives it as described under
 [Host integration](#host-integration-implemented).
 
