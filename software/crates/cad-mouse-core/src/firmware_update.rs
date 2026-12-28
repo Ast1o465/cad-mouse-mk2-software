@@ -24,6 +24,8 @@ pub const UF2_BLOCK_SIZE: usize = 512;
 pub const UF2_MAX_PAYLOAD: usize = 476;
 /// Refuse absurdly large files early (16 MiB is far above RP2040/RP2350 images).
 pub const MAX_UF2_BYTES: u64 = 16 * 1024 * 1024;
+/// Maximum accepted size of a previous-firmware backup source.
+pub const MAX_PREVIOUS_FIRMWARE_BYTES: u64 = MAX_UF2_BYTES;
 /// Copy chunk size for progress updates and bounded memory use.
 pub const COPY_CHUNK_BYTES: usize = 16 * 1024;
 
@@ -177,6 +179,12 @@ impl Uf2Family {
     }
 }
 
+impl std::fmt::Display for Uf2Family {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.label())
+    }
+}
+
 /// Validated summary of a UF2 firmware image.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Uf2Info {
@@ -259,6 +267,23 @@ pub enum UpdateError {
     PreviousFirmwareMissing { path: PathBuf },
     #[error("previous firmware {path} is empty")]
     PreviousFirmwareEmpty { path: PathBuf },
+    #[error(
+        "previous firmware {path} is {size} bytes; maximum supported is {max} bytes",
+        max = MAX_PREVIOUS_FIRMWARE_BYTES
+    )]
+    PreviousFirmwareTooLarge { path: PathBuf, size: u64 },
+    #[error("UF2 image targets {family} but bootloader drive {path} reports {chip}")]
+    FamilyChipMismatch {
+        family: Uf2Family,
+        chip: BootloaderChip,
+        path: PathBuf,
+    },
+    #[error("bootloader drive {path} changed or disappeared after the update was planned")]
+    DriveChanged { path: PathBuf },
+    #[error(
+        "backup folder {backup_dir} must not be inside bootloader drive {drive} (use a folder on the PC)"
+    )]
+    BackupDirOnBootloaderDrive { backup_dir: PathBuf, drive: PathBuf },
     #[error("update was not confirmed by the user")]
     ConfirmationRequired,
     #[error("source firmware {path} changed after the update was planned")]
@@ -419,11 +444,46 @@ pub fn inspect_uf2(path: &Path) -> Result<Uf2Info, UpdateError> {
             size: metadata.len(),
         });
     }
-    let bytes = fs::read(path).map_err(|source| UpdateError::Read {
+    let bytes = read_bounded(path, MAX_UF2_BYTES)?;
+    validate_uf2_bytes(&bytes)
+}
+
+/// Reads a regular file while enforcing a hard byte limit, including when the
+/// file grows after the initial metadata check.
+fn read_bounded(path: &Path, max_bytes: u64) -> Result<Vec<u8>, UpdateError> {
+    let file = fs::File::open(path).map_err(|source| UpdateError::Read {
         path: path.to_path_buf(),
         source,
     })?;
-    validate_uf2_bytes(&bytes)
+    let metadata = file.metadata().map_err(|source| UpdateError::Read {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    if !metadata.is_file() {
+        return Err(UpdateError::Read {
+            path: path.to_path_buf(),
+            source: io::Error::new(io::ErrorKind::InvalidInput, "not a regular file"),
+        });
+    }
+    if metadata.len() > max_bytes {
+        return Err(UpdateError::TooLarge {
+            size: metadata.len(),
+        });
+    }
+    let capacity = usize::try_from(metadata.len()).unwrap_or(usize::MAX);
+    let mut bytes = Vec::with_capacity(capacity.min(1024 * 1024));
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|source| UpdateError::Read {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(UpdateError::TooLarge {
+            size: bytes.len() as u64,
+        });
+    }
+    Ok(bytes)
 }
 
 fn path_has_uf2_extension(path: &Path) -> bool {
@@ -449,6 +509,24 @@ impl BootloaderChip {
             Self::Rp2040 => "RP2040",
             Self::Rp2350 => "RP2350",
         }
+    }
+
+    /// Whether a UF2 family can run on this bootloader chip.
+    pub const fn supports(self, family: Uf2Family) -> bool {
+        matches!(
+            (self, family),
+            (Self::Rp2040, Uf2Family::Rp2040)
+                | (
+                    Self::Rp2350,
+                    Uf2Family::Rp2350ArmSecure | Uf2Family::Rp2350RiscV
+                )
+        )
+    }
+}
+
+impl std::fmt::Display for BootloaderChip {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.label())
     }
 }
 
@@ -640,12 +718,8 @@ fn first_free_backup_path(backup_dir: &Path, file_name: &str) -> PathBuf {
     backup_dir.join(file_name)
 }
 
-/// Copies `previous` into `backup_dir` without ever overwriting an existing
-/// backup, returning the created backup path.
-pub fn backup_previous_firmware(
-    previous: &Path,
-    backup_dir: &Path,
-) -> Result<PathBuf, UpdateError> {
+/// Validates the optional previous-firmware source and returns its size.
+fn validate_previous_firmware(previous: &Path) -> Result<u64, UpdateError> {
     let metadata = fs::metadata(previous).map_err(|_| UpdateError::PreviousFirmwareMissing {
         path: previous.to_path_buf(),
     })?;
@@ -659,14 +733,54 @@ pub fn backup_previous_firmware(
             path: previous.to_path_buf(),
         });
     }
+    if metadata.len() > MAX_PREVIOUS_FIRMWARE_BYTES {
+        return Err(UpdateError::PreviousFirmwareTooLarge {
+            path: previous.to_path_buf(),
+            size: metadata.len(),
+        });
+    }
+    Ok(metadata.len())
+}
+
+/// Copies `previous` into `backup_dir` without ever overwriting an existing
+/// backup, returning the created backup path.
+///
+/// The source is streamed in bounded chunks, its size is capped at
+/// [`MAX_PREVIOUS_FIRMWARE_BYTES`], and a partially written backup file is
+/// removed if reading or writing fails.
+pub fn backup_previous_firmware(
+    previous: &Path,
+    backup_dir: &Path,
+) -> Result<PathBuf, UpdateError> {
+    validate_previous_firmware(previous)?;
     fs::create_dir_all(backup_dir).map_err(|source| UpdateError::CreateDir {
         path: backup_dir.to_path_buf(),
         source,
     })?;
-    let bytes = fs::read(previous).map_err(|source| UpdateError::Read {
+    let mut source_file = fs::File::open(previous).map_err(|source| UpdateError::Read {
         path: previous.to_path_buf(),
         source,
     })?;
+    let opened_metadata = source_file.metadata().map_err(|source| UpdateError::Read {
+        path: previous.to_path_buf(),
+        source,
+    })?;
+    if !opened_metadata.is_file() {
+        return Err(UpdateError::PreviousFirmwareMissing {
+            path: previous.to_path_buf(),
+        });
+    }
+    if opened_metadata.len() == 0 {
+        return Err(UpdateError::PreviousFirmwareEmpty {
+            path: previous.to_path_buf(),
+        });
+    }
+    if opened_metadata.len() > MAX_PREVIOUS_FIRMWARE_BYTES {
+        return Err(UpdateError::PreviousFirmwareTooLarge {
+            path: previous.to_path_buf(),
+            size: opened_metadata.len(),
+        });
+    }
 
     for attempt in 0..1024u32 {
         let path = first_free_backup_path(backup_dir, &backup_file_name(previous));
@@ -677,12 +791,49 @@ pub fn backup_previous_firmware(
         };
         match OpenOptions::new().write(true).create_new(true).open(&path) {
             Ok(mut file) => {
-                file.write_all(&bytes)
-                    .and_then(|()| file.flush())
-                    .map_err(|source| UpdateError::Write {
+                let mut buffer = [0u8; COPY_CHUNK_BYTES];
+                let mut copied = 0u64;
+                loop {
+                    let read = match source_file.read(&mut buffer) {
+                        Ok(read) => read,
+                        Err(source) => {
+                            drop(file);
+                            let _ = fs::remove_file(&path);
+                            return Err(UpdateError::Read {
+                                path: previous.to_path_buf(),
+                                source,
+                            });
+                        }
+                    };
+                    if read == 0 {
+                        break;
+                    }
+                    copied = copied.saturating_add(read as u64);
+                    if copied > MAX_PREVIOUS_FIRMWARE_BYTES {
+                        drop(file);
+                        let _ = fs::remove_file(&path);
+                        return Err(UpdateError::PreviousFirmwareTooLarge {
+                            path: previous.to_path_buf(),
+                            size: copied,
+                        });
+                    }
+                    if let Err(source) = file.write_all(&buffer[..read]) {
+                        drop(file);
+                        let _ = fs::remove_file(&path);
+                        return Err(UpdateError::Write {
+                            path: path.clone(),
+                            source,
+                        });
+                    }
+                }
+                if let Err(source) = file.flush() {
+                    drop(file);
+                    let _ = fs::remove_file(&path);
+                    return Err(UpdateError::Write {
                         path: path.clone(),
                         source,
-                    })?;
+                    });
+                }
                 return Ok(path);
             }
             Err(source) if source.kind() == io::ErrorKind::AlreadyExists => continue,
@@ -727,6 +878,81 @@ fn unique_suffixed_path(path: &Path, attempt: u32) -> PathBuf {
     path.with_file_name(next_name)
 }
 
+/// Resolves an absolute, canonical path for comparisons, even when the final
+/// path component does not exist yet.
+fn resolve_for_comparison(path: &Path) -> PathBuf {
+    if let Ok(canonical) = fs::canonicalize(path) {
+        return canonical;
+    }
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    };
+    if let Some(parent) = absolute.parent()
+        && let Some(name) = absolute.file_name()
+    {
+        let mut resolved = resolve_for_comparison(parent);
+        resolved.push(name);
+        return resolved;
+    }
+    absolute
+}
+
+fn path_is_within(child: &Path, root: &Path) -> bool {
+    let child = resolve_for_comparison(child);
+    let root = resolve_for_comparison(root);
+    let child_components: Vec<String> = child
+        .components()
+        .map(|component| component.as_os_str().to_string_lossy().into_owned())
+        .collect();
+    let root_components: Vec<String> = root
+        .components()
+        .map(|component| component.as_os_str().to_string_lossy().into_owned())
+        .collect();
+    if child_components.len() < root_components.len() {
+        return false;
+    }
+    child_components
+        .iter()
+        .zip(&root_components)
+        .all(|(left, right)| {
+            if cfg!(windows) {
+                left.eq_ignore_ascii_case(right)
+            } else {
+                left == right
+            }
+        })
+}
+
+fn ensure_backup_dir_outside_drive(
+    backup_dir: &Path,
+    drive_path: &Path,
+) -> Result<(), UpdateError> {
+    if path_is_within(backup_dir, drive_path) {
+        return Err(UpdateError::BackupDirOnBootloaderDrive {
+            backup_dir: backup_dir.to_path_buf(),
+            drive: drive_path.to_path_buf(),
+        });
+    }
+    Ok(())
+}
+
+fn ensure_family_matches_chip(uf2: &Uf2Info, drive: &BootloaderDrive) -> Result<(), UpdateError> {
+    if let (Some(family), Some(chip)) = (uf2.family, drive.chip)
+        && !chip.supports(family)
+    {
+        return Err(UpdateError::FamilyChipMismatch {
+            family,
+            chip,
+            path: drive.path.clone(),
+        });
+    }
+    Ok(())
+}
+
 /// Validates the chosen UF2 and bootloader drive and builds an [`UpdatePlan`].
 ///
 /// This performs only reads. No files are written until
@@ -738,38 +964,31 @@ pub fn plan_update(
     previous_firmware: Option<&Path>,
 ) -> Result<UpdatePlan, UpdateError> {
     let uf2 = inspect_uf2(uf2_path)?;
-    if inspect_bootloader_dir(&drive.path).is_none() {
-        return Err(UpdateError::NotBootloaderDrive {
+    let fresh_drive =
+        inspect_bootloader_dir(&drive.path).ok_or_else(|| UpdateError::NotBootloaderDrive {
+            path: drive.path.clone(),
+        })?;
+    if fresh_drive.info != drive.info || fresh_drive.chip != drive.chip {
+        return Err(UpdateError::DriveChanged {
             path: drive.path.clone(),
         });
     }
+    ensure_family_matches_chip(&uf2, &fresh_drive)?;
+    ensure_backup_dir_outside_drive(backup_dir, &fresh_drive.path)?;
     let file_name = uf2_path
         .file_name()
         .ok_or_else(|| UpdateError::NotUf2Extension {
             path: uf2_path.to_path_buf(),
         })?
         .to_os_string();
-    let destination = drive.path.join(file_name);
+    let destination = fresh_drive.path.join(file_name);
     if destination.exists() {
         return Err(UpdateError::DestinationExists { path: destination });
     }
 
     let previous_firmware = match previous_firmware {
         Some(previous) => {
-            let metadata =
-                fs::metadata(previous).map_err(|_| UpdateError::PreviousFirmwareMissing {
-                    path: previous.to_path_buf(),
-                })?;
-            if !metadata.is_file() {
-                return Err(UpdateError::PreviousFirmwareMissing {
-                    path: previous.to_path_buf(),
-                });
-            }
-            if metadata.len() == 0 {
-                return Err(UpdateError::PreviousFirmwareEmpty {
-                    path: previous.to_path_buf(),
-                });
-            }
+            validate_previous_firmware(previous)?;
             Some(previous.to_path_buf())
         }
         None => None,
@@ -778,7 +997,7 @@ pub fn plan_update(
     Ok(UpdatePlan {
         uf2,
         uf2_path: uf2_path.to_path_buf(),
-        drive: drive.clone(),
+        drive: fresh_drive,
         destination,
         previous_firmware,
         backup_dir: backup_dir.to_path_buf(),
@@ -804,20 +1023,30 @@ where
     if !confirmed {
         return Err(UpdateError::ConfirmationRequired);
     }
-    if inspect_bootloader_dir(&plan.drive.path).is_none() {
-        return Err(UpdateError::NotBootloaderDrive {
+    let fresh_drive = inspect_bootloader_dir(&plan.drive.path).ok_or_else(|| {
+        UpdateError::NotBootloaderDrive {
+            path: plan.drive.path.clone(),
+        }
+    })?;
+    if fresh_drive.info != plan.drive.info || fresh_drive.chip != plan.drive.chip {
+        return Err(UpdateError::DriveChanged {
             path: plan.drive.path.clone(),
         });
     }
+    ensure_family_matches_chip(&plan.uf2, &fresh_drive)?;
+    ensure_backup_dir_outside_drive(&plan.backup_dir, &fresh_drive.path)?;
     if plan.destination.exists() {
         return Err(UpdateError::DestinationExists {
             path: plan.destination.clone(),
         });
     }
 
-    let bytes = fs::read(&plan.uf2_path).map_err(|source| UpdateError::Read {
-        path: plan.uf2_path.clone(),
-        source,
+    let bytes = read_bounded(&plan.uf2_path, MAX_UF2_BYTES).map_err(|error| match error {
+        UpdateError::Read { source, .. } => UpdateError::Read {
+            path: plan.uf2_path.clone(),
+            source,
+        },
+        other => other,
     })?;
     let fresh = validate_uf2_bytes(&bytes)?;
     if fresh.sha256 != plan.uf2.sha256 || fresh.size != plan.uf2.size {
@@ -857,7 +1086,7 @@ where
     }
     drop(file);
 
-    let readback_verified = match fs::read(&plan.destination) {
+    let readback_verified = match read_bounded(&plan.destination, MAX_UF2_BYTES) {
         Ok(read_back) => {
             if read_back != bytes {
                 let _ = fs::remove_file(&plan.destination);
@@ -867,7 +1096,9 @@ where
             }
             Some(true)
         }
-        Err(source) if source.kind() == io::ErrorKind::NotFound => Some(false),
+        Err(UpdateError::Read { source, .. }) if source.kind() == io::ErrorKind::NotFound => {
+            Some(false)
+        }
         Err(_) => None,
     };
 
@@ -1219,7 +1450,7 @@ mod tests {
     fn confirmed_update_backs_up_previous_and_reports_progress() {
         let dir = temp_dir("execute");
         let drive_path = bootloader_dir(&dir, "RPI-RP2");
-        let uf2_bytes = make_uf2(FAMILY_RP2350_ARM_S, 40); // > one copy chunk
+        let uf2_bytes = make_uf2(FAMILY_RP2040, 40); // > one copy chunk
         let source = write_uf2(&dir, "firmware.uf2", &uf2_bytes);
         let previous = write_uf2(&dir, "previous.uf2", b"previous firmware bytes");
         let backup_dir = dir.join("backups");
@@ -1273,6 +1504,82 @@ mod tests {
             Err(UpdateError::PreviousFirmwareMissing { .. })
         ));
         assert!(!plan.destination.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plan_rejects_family_chip_mismatch_and_backup_dir_on_bootloader_drive() {
+        let dir = temp_dir("plan_guards");
+        let drive_path = bootloader_dir(&dir, "RPI-RP2");
+        let rp2350_source = write_uf2(&dir, "rp2350.uf2", &make_uf2(FAMILY_RP2350_ARM_S, 2));
+        let rp2040_source = write_uf2(&dir, "rp2040.uf2", &make_uf2(FAMILY_RP2040, 2));
+        let backup_dir = dir.join("backups");
+        let drive = inspect_bootloader_dir(&drive_path).expect("drive");
+
+        assert!(matches!(
+            plan_update(&rp2350_source, &drive, &backup_dir, None),
+            Err(UpdateError::FamilyChipMismatch { .. })
+        ));
+        assert!(matches!(
+            plan_update(&rp2040_source, &drive, &drive_path.join("backups"), None),
+            Err(UpdateError::BackupDirOnBootloaderDrive { .. })
+        ));
+        assert!(matches!(
+            plan_update(&rp2040_source, &drive, &drive_path, None),
+            Err(UpdateError::BackupDirOnBootloaderDrive { .. })
+        ));
+        let plan = plan_update(&rp2040_source, &drive, &backup_dir, None).expect("valid plan");
+        assert_eq!(plan.destination, drive_path.join("rp2040.uf2"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn execute_refuses_when_bootloader_drive_changed_after_planning() {
+        let dir = temp_dir("drive_changed");
+        let drive_path = bootloader_dir(&dir, "RPI-RP2");
+        let source = write_uf2(&dir, "new.uf2", &make_uf2(FAMILY_RP2040, 1));
+        let backup_dir = dir.join("backups");
+        let drive = inspect_bootloader_dir(&drive_path).expect("drive");
+        let plan = plan_update(&source, &drive, &backup_dir, None).expect("plan");
+        fs::write(
+            drive_path.join(INFO_UF2_FILE),
+            "UF2 Bootloader v2.0\nModel: Raspberry Pi RP2040\n",
+        )
+        .expect("replace info");
+        let result = execute_update(&plan, true, &mut |_, _| {});
+        assert!(matches!(result, Err(UpdateError::DriveChanged { .. })));
+        assert!(!plan.destination.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn oversized_previous_firmware_is_rejected_without_partial_backup() {
+        let dir = temp_dir("oversized_previous");
+        let drive_path = bootloader_dir(&dir, "RPI-RP2");
+        let source = write_uf2(&dir, "new.uf2", &make_uf2(FAMILY_RP2040, 1));
+        let previous = dir.join("huge.uf2");
+        let file = fs::File::create(&previous).expect("create huge file");
+        file.set_len(MAX_PREVIOUS_FIRMWARE_BYTES + 1)
+            .expect("extend huge file");
+        drop(file);
+        let backup_dir = dir.join("backups");
+        let drive = inspect_bootloader_dir(&drive_path).expect("drive");
+
+        assert!(matches!(
+            plan_update(&source, &drive, &backup_dir, Some(&previous)),
+            Err(UpdateError::PreviousFirmwareTooLarge { .. })
+        ));
+        assert!(matches!(
+            backup_previous_firmware(&previous, &backup_dir),
+            Err(UpdateError::PreviousFirmwareTooLarge { .. })
+        ));
+        let leftovers: Vec<_> = fs::read_dir(&backup_dir)
+            .map(|entries| entries.flatten().collect())
+            .unwrap_or_default();
+        assert!(
+            leftovers.is_empty(),
+            "unexpected backup files: {leftovers:?}"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 

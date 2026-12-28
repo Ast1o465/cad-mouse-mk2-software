@@ -312,9 +312,11 @@ Phase 4):
   RP2040/RP2350 UF2 bootloader drives by looking for `INFO_UF2.TXT` at the drive
   root (Windows drive letters; usual removable mount points on Linux/macOS;
   `CAD_MOUSE_UF2_ROOTS` overrides the candidate roots with a platform path
-  list). Nothing is scanned, written or flashed when the app starts or connects.
-  Put the mouse into bootloader mode (hold BOOTSEL while connecting/resetting)
-  and scan explicitly.
+  list). Scanning, UF2 inspection and plan preparation run in background
+  threads; the UI stays responsive and unlocks even if a worker exits
+  unexpectedly. Nothing is scanned, written or flashed when the app starts or
+  connects. Put the mouse into bootloader mode (hold BOOTSEL while
+  connecting/resetting) and scan explicitly.
 - **UF2 inspection:** enter the `.uf2` path and press *Inspect UF2*. The file
   must be non-empty, at most 16 MiB, a multiple of 512 bytes, have valid
   UF2 start/end magics, valid payload sizes (`1..=476`), sequential block
@@ -325,18 +327,22 @@ Phase 4):
   SHA-256.
 - **Previous firmware backup (optional):** select a previously flashed `.uf2`
   and a backup folder (default `firmware_backups`). The previous firmware is
-  copied into that folder with `create_new` before the new image is written;
-  existing backups are never overwritten (a numeric suffix is added instead).
-  If the backup fails, the update is aborted before the bootloader drive is
-  touched. With no previous firmware selected, no backup is made.
+  streamed in bounded chunks (max 16 MiB) into that folder with `create_new`
+  before the new image is written; existing backups are never overwritten (a
+  numeric suffix is added instead) and a partial backup file is removed on
+  failure. The backup folder must be on the PC, not inside the bootloader
+  drive. If the backup fails, the update is aborted before the bootloader drive
+  is touched. With no previous firmware selected, no backup is made.
 - **Plan & explicit confirmation:** *Prepare update plan* validates the drive
-  again (must still contain `INFO_UF2.TXT`), refuses to overwrite an existing
-  destination file, re-inspects the UF2 and shows source, destination, SHA-256
-  and the planned backup path. Writing is enabled only after ticking the
-  confirmation checkbox and pressing *Write UF2 to bootloader*; changing any
-  path or drive selection clears the plan and the checkbox. The worker
-  re-checks the drive, destination and source SHA-256 immediately before
-  copying and refuses if the source changed after planning.
+  again (must still contain `INFO_UF2.TXT` and matching drive identity),
+  rejects a UF2 family/chip mismatch (RP2040 image on RP2350 or vice versa),
+  refuses to overwrite an existing destination file, re-inspects the UF2 and
+  shows source, destination, SHA-256 and the planned backup path. Writing is
+  enabled only after ticking the confirmation checkbox and pressing *Write UF2
+  to bootloader*; changing any path or drive selection clears the plan and the
+  checkbox. The worker re-checks the drive identity/`INFO_UF2.TXT`, destination
+  and source SHA-256 immediately before copying and refuses if the source or
+  drive changed after planning.
 - **Progress, log and failure handling:** the copy runs in a background thread
   in 16 KiB chunks with a progress bar, byte counters and a timestamped log.
   After writing, the destination is read back and compared when still present;

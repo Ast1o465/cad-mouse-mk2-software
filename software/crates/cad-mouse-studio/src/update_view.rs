@@ -22,14 +22,31 @@ const COLOR_OK: Color32 = Color32::from_rgb(80, 190, 110);
 const COLOR_WARN: Color32 = Color32::from_rgb(235, 170, 70);
 const COLOR_ERROR: Color32 = Color32::from_rgb(235, 95, 80);
 
-/// Events sent from the background copy thread to the UI.
+/// Events sent from a background update thread to the UI.
 #[derive(Debug)]
 enum UpdateEvent {
-    Progress { done: u64, total: u64 },
+    Progress {
+        done: u64,
+        total: u64,
+    },
     Finished(Result<UpdateOutcome, String>),
+    ScanFinished(Result<Vec<BootloaderDrive>, String>),
+    InspectFinished {
+        path: PathBuf,
+        result: Result<cad_mouse_core::firmware_update::Uf2Info, String>,
+    },
+    PlanFinished(Result<UpdatePlan, String>),
 }
 
-/// Background copy worker receiver.
+/// Background operation currently owned by the update worker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PendingOp {
+    Scan,
+    Inspect,
+    Plan,
+}
+
+/// Background copy/scan/inspect/plan worker receiver.
 struct UpdateWorker {
     receiver: Receiver<UpdateEvent>,
 }
@@ -48,6 +65,7 @@ pub struct UpdatePanel {
     progress_done: u64,
     progress_total: u64,
     last_outcome: Option<Result<UpdateOutcome, String>>,
+    pending_op: Option<PendingOp>,
     worker: Option<UpdateWorker>,
     log: Vec<String>,
     log_started: Instant,
@@ -77,6 +95,7 @@ impl UpdatePanel {
             progress_done: 0,
             progress_total: 0,
             last_outcome: None,
+            pending_op: None,
             worker: None,
             log: Vec::new(),
             log_started: Instant::now(),
@@ -104,27 +123,54 @@ impl UpdatePanel {
         self.invalidate_plan();
     }
 
+    fn operation_pending(&self) -> bool {
+        self.busy || self.pending_op.is_some()
+    }
+
+    /// Spawns a background scan/inspect/plan thread. Returns `false` when
+    /// another operation is active or the thread cannot start.
+    fn spawn_operation<F>(&mut self, op: PendingOp, name: &'static str, task: F) -> bool
+    where
+        F: FnOnce() -> UpdateEvent + Send + 'static,
+    {
+        if self.operation_pending() {
+            return false;
+        }
+        let (sender, receiver) = mpsc::channel();
+        let spawn_result = thread::Builder::new().name(name.to_owned()).spawn(move || {
+            let _ = sender.send(task());
+        });
+        if let Err(error) = spawn_result {
+            let message = format!("Failed to start update worker: {error}");
+            self.push_log(message.clone());
+            self.error = Some(message);
+            self.status = "Background operation could not start.".to_owned();
+            return false;
+        }
+        self.worker = Some(UpdateWorker { receiver });
+        self.pending_op = Some(op);
+        true
+    }
+
     fn scan_drives(&mut self) {
-        let drives = discover_bootloader_drives();
-        let count = drives.len();
-        if count == 0 {
-            self.push_log("Bootloader scan: no UF2 drive with INFO_UF2.TXT found.");
-            self.status = "No bootloader drive found. Hold BOOTSEL while connecting or resetting the mouse, then scan again.".to_owned();
-        } else {
-            for drive in &drives {
-                self.push_log(format!(
-                    "Bootloader scan: found {} ({})",
-                    drive.path.display(),
-                    drive.chip.map_or("chip unknown", |chip| chip.label())
-                ));
-            }
-            self.status = format!("Found {count} UF2 bootloader drive(s).");
+        if self.busy {
+            return;
         }
         self.error = None;
-        self.adopt_drives(drives);
+        self.status = "Scanning for UF2 bootloader drives...".to_owned();
+        self.push_log("Bootloader scan started.");
+        let spawned = self.spawn_operation(PendingOp::Scan, "cadm-uf2-scan", || {
+            UpdateEvent::ScanFinished(Ok(discover_bootloader_drives()))
+        });
+        if !spawned && self.error.is_none() {
+            self.status = "Another update operation is already in progress.".to_owned();
+        }
     }
 
     fn inspect_choice(&mut self) {
+        if self.busy {
+            return;
+        }
         let text = self.uf2_path.trim();
         if text.is_empty() {
             self.error = Some("Enter the path of a .uf2 firmware file first.".to_owned());
@@ -133,34 +179,25 @@ impl UpdatePanel {
             return;
         }
         let path = PathBuf::from(text);
-        match inspect_uf2(&path) {
-            Ok(info) => {
-                self.push_log(format!(
-                    "Inspected {}: {} byte(s), {} block(s), SHA-256 {}, CRC32 {:08X}",
-                    path.display(),
-                    info.size,
-                    info.blocks,
-                    info.sha256,
-                    info.crc32
-                ));
-                self.status =
-                    "UF2 image validated. Review the metadata and prepare the update plan."
-                        .to_owned();
-                self.error = None;
-                self.inspected = Some((path, info));
-                self.invalidate_plan();
+        self.invalidate_plan();
+        self.inspected = None;
+        self.error = None;
+        self.status = format!("Inspecting {}...", path.display());
+        let thread_path = path.clone();
+        let spawned = self.spawn_operation(PendingOp::Inspect, "cadm-uf2-inspect", move || {
+            let result = inspect_uf2(&thread_path).map_err(|error| error.to_string());
+            UpdateEvent::InspectFinished {
+                path: thread_path,
+                result,
             }
-            Err(error) => {
-                self.push_log(format!("UF2 inspection failed: {error}"));
-                self.error = Some(error.to_string());
-                self.inspected = None;
-                self.invalidate_plan();
-            }
+        });
+        if !spawned && self.error.is_none() {
+            self.status = "Another update operation is already in progress.".to_owned();
         }
     }
 
     fn prepare_plan(&mut self) {
-        if self.busy {
+        if self.operation_pending() {
             return;
         }
         let Some(drive) = self.drives.get(self.selected_drive).cloned() else {
@@ -188,32 +225,21 @@ impl UpdatePanel {
             Some(PathBuf::from(previous_text))
         };
 
-        match plan_update(&uf2_path, &drive, &backup_dir, previous.as_deref()) {
-            Ok(plan) => {
-                self.push_log(format!(
-                    "Planned update: {} (SHA-256 {}) -> {}",
-                    plan.uf2_path.display(),
-                    plan.uf2.sha256,
-                    plan.destination.display()
-                ));
-                if let Some(hint) = plan.backup_hint() {
-                    self.push_log(format!(
-                        "Previous firmware backup will be written to {}",
-                        hint.display()
-                    ));
-                }
-                self.inspected = Some((plan.uf2_path.clone(), plan.uf2.clone()));
-                self.status = "Update plan ready. Review it and tick the confirmation checkbox before writing.".to_owned();
-                self.error = None;
-                self.last_outcome = None;
-                self.confirm_checked = false;
-                self.plan = Some(plan);
-            }
-            Err(error) => {
-                self.push_log(format!("Could not prepare update plan: {error}"));
-                self.error = Some(error.to_string());
-                self.invalidate_plan();
-            }
+        self.invalidate_plan();
+        self.error = None;
+        self.status = "Preparing update plan...".to_owned();
+        self.push_log(format!(
+            "Preparing update plan: {} -> {}",
+            uf2_path.display(),
+            drive.path.display()
+        ));
+        let spawned = self.spawn_operation(PendingOp::Plan, "cadm-uf2-plan", move || {
+            let result = plan_update(&uf2_path, &drive, &backup_dir, previous.as_deref())
+                .map_err(|error| error.to_string());
+            UpdateEvent::PlanFinished(result)
+        });
+        if !spawned && self.error.is_none() {
+            self.status = "Another update operation is already in progress.".to_owned();
         }
     }
 
@@ -221,8 +247,8 @@ impl UpdatePanel {
     /// drive untouched) when there is no plan, confirmation is missing, an
     /// update is already running, or the worker thread cannot start.
     fn start_update(&mut self) -> bool {
-        if self.busy {
-            self.error = Some("An update is already in progress.".to_owned());
+        if self.operation_pending() {
+            self.error = Some("An update operation is already in progress.".to_owned());
             return false;
         }
         let Some(plan) = self.plan.clone() else {
@@ -276,19 +302,24 @@ impl UpdatePanel {
         true
     }
 
-    /// Drains worker events. Safe to call every frame.
+    /// Drains worker events and detects a worker that exited without reporting
+    /// a terminal event. Safe to call every frame.
     pub fn tick(&mut self) {
         let mut events = Vec::new();
+        let mut disconnected = false;
         if let Some(worker) = &self.worker {
             loop {
                 match worker.receiver.try_recv() {
                     Ok(event) => events.push(event),
                     Err(TryRecvError::Empty) => break,
-                    Err(TryRecvError::Disconnected) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
                 }
             }
         }
-        let mut finished = false;
+        let mut terminal_event = false;
         for event in events {
             match event {
                 UpdateEvent::Progress { done, total } => {
@@ -296,14 +327,118 @@ impl UpdatePanel {
                     self.progress_total = total;
                 }
                 UpdateEvent::Finished(result) => {
-                    finished = true;
+                    terminal_event = true;
                     self.handle_finished(result);
+                }
+                UpdateEvent::ScanFinished(result) => {
+                    terminal_event = true;
+                    self.pending_op = None;
+                    match result {
+                        Ok(drives) => self.handle_scan_finished(drives),
+                        Err(message) => {
+                            self.push_log(format!("Bootloader scan failed: {message}"));
+                            self.error = Some(message);
+                            self.status = "Bootloader scan failed; see the error above.".to_owned();
+                        }
+                    }
+                }
+                UpdateEvent::InspectFinished { path, result } => {
+                    terminal_event = true;
+                    self.pending_op = None;
+                    match result {
+                        Ok(info) => {
+                            self.push_log(format!(
+                                "Inspected {}: {} byte(s), {} block(s), SHA-256 {}, CRC32 {:08X}",
+                                path.display(),
+                                info.size,
+                                info.blocks,
+                                info.sha256,
+                                info.crc32
+                            ));
+                            self.status =
+                                "UF2 image validated. Review the metadata and prepare the update plan."
+                                    .to_owned();
+                            self.error = None;
+                            self.inspected = Some((path, info));
+                            self.invalidate_plan();
+                        }
+                        Err(message) => {
+                            self.push_log(format!("UF2 inspection failed: {message}"));
+                            self.error = Some(message);
+                            self.inspected = None;
+                            self.invalidate_plan();
+                        }
+                    }
+                }
+                UpdateEvent::PlanFinished(result) => {
+                    terminal_event = true;
+                    self.pending_op = None;
+                    match result {
+                        Ok(plan) => {
+                            self.push_log(format!(
+                                "Planned update: {} (SHA-256 {}) -> {}",
+                                plan.uf2_path.display(),
+                                plan.uf2.sha256,
+                                plan.destination.display()
+                            ));
+                            if let Some(hint) = plan.backup_hint() {
+                                self.push_log(format!(
+                                    "Previous firmware backup will be written to {}",
+                                    hint.display()
+                                ));
+                            }
+                            self.inspected = Some((plan.uf2_path.clone(), plan.uf2.clone()));
+                            self.status = "Update plan ready. Review it and tick the confirmation checkbox before writing.".to_owned();
+                            self.error = None;
+                            self.last_outcome = None;
+                            self.confirm_checked = false;
+                            self.plan = Some(plan);
+                        }
+                        Err(message) => {
+                            self.push_log(format!("Could not prepare update plan: {message}"));
+                            self.error = Some(message);
+                            self.invalidate_plan();
+                        }
+                    }
                 }
             }
         }
-        if finished {
+        if terminal_event {
             self.worker = None;
+        } else if disconnected && self.worker.is_some() {
+            // The thread exited or panicked without sending a terminal event.
+            // Do not leave the UI stuck in a busy state forever.
+            self.worker = None;
+            let message =
+                "Update worker stopped unexpectedly before reporting a result.".to_owned();
+            if self.busy {
+                self.push_log(message.clone());
+                self.handle_finished(Err(message));
+            } else if self.pending_op.take().is_some() {
+                self.push_log(format!("Background operation failed: {message}"));
+                self.error = Some(message);
+                self.status = "Background operation failed; see the error above.".to_owned();
+            }
         }
+    }
+
+    fn handle_scan_finished(&mut self, drives: Vec<BootloaderDrive>) {
+        let count = drives.len();
+        if count == 0 {
+            self.push_log("Bootloader scan: no UF2 drive with INFO_UF2.TXT found.");
+            self.status = "No bootloader drive found. Hold BOOTSEL while connecting or resetting the mouse, then scan again.".to_owned();
+        } else {
+            for drive in &drives {
+                self.push_log(format!(
+                    "Bootloader scan: found {} ({})",
+                    drive.path.display(),
+                    drive.chip.map_or("chip unknown", |chip| chip.label())
+                ));
+            }
+            self.status = format!("Found {count} UF2 bootloader drive(s).");
+        }
+        self.error = None;
+        self.adopt_drives(drives);
     }
 
     fn handle_finished(&mut self, result: Result<UpdateOutcome, String>) {
@@ -348,15 +483,15 @@ impl UpdatePanel {
         self.last_outcome = Some(result);
     }
 
-    /// Whether the tab has a background write in progress.
+    /// Whether any background operation is still pending (used by tests).
     #[cfg(test)]
-    fn is_busy(&self) -> bool {
-        self.busy
+    fn is_working(&self) -> bool {
+        self.operation_pending() || self.worker.is_some()
     }
 
-    /// Whether the tab needs frequent repaints (active copy).
+    /// Whether the tab needs frequent repaints (active copy or background I/O).
     pub fn wants_repaint(&self) -> bool {
-        self.busy || self.worker.is_some()
+        self.operation_pending() || self.worker.is_some()
     }
 
     fn render_drive_section(&mut self, ui: &mut egui::Ui) {
@@ -366,7 +501,10 @@ impl UpdatePanel {
         );
         ui.horizontal_wrapped(|ui| {
             if ui
-                .add_enabled(!self.busy, egui::Button::new("Scan for bootloader drives"))
+                .add_enabled(
+                    !self.operation_pending(),
+                    egui::Button::new("Scan for bootloader drives"),
+                )
                 .clicked()
             {
                 self.scan_drives();
@@ -417,9 +555,11 @@ impl UpdatePanel {
 
     fn render_image_section(&mut self, ui: &mut egui::Ui) {
         ui.heading("2. Firmware image (.uf2)");
+        let pending = self.operation_pending();
         ui.horizontal(|ui| {
             ui.label("UF2 file:");
-            let response = ui.add(
+            let response = ui.add_enabled(
+                !pending,
                 egui::TextEdit::singleline(&mut self.uf2_path)
                     .desired_width(460.0)
                     .hint_text("firmware/cad-mouse-mk2-rp2040-tli493d-a1b6.uf2"),
@@ -430,7 +570,7 @@ impl UpdatePanel {
                 self.error = None;
             }
             if ui
-                .add_enabled(!self.busy, egui::Button::new("Inspect UF2"))
+                .add_enabled(!pending, egui::Button::new("Inspect UF2"))
                 .clicked()
             {
                 self.inspect_choice();
@@ -483,9 +623,11 @@ impl UpdatePanel {
         ui.label(
             "Select the previously flashed .uf2 to keep a copy on the PC before writing. Existing backups are never overwritten. Leave empty if there is no previous firmware to back up.",
         );
+        let pending = self.operation_pending();
         ui.horizontal(|ui| {
             ui.label("Previous firmware (optional):");
-            let response = ui.add(
+            let response = ui.add_enabled(
+                !pending,
                 egui::TextEdit::singleline(&mut self.previous_path)
                     .desired_width(420.0)
                     .hint_text("firmware_backups/previous.uf2"),
@@ -497,7 +639,8 @@ impl UpdatePanel {
         });
         ui.horizontal(|ui| {
             ui.label("Backup folder:");
-            let response = ui.add(
+            let response = ui.add_enabled(
+                !pending,
                 egui::TextEdit::singleline(&mut self.backup_dir)
                     .desired_width(300.0)
                     .hint_text("firmware_backups"),
@@ -511,8 +654,9 @@ impl UpdatePanel {
 
     fn render_plan_section(&mut self, ui: &mut egui::Ui) {
         ui.heading("4. Plan, confirmation and write");
+        let pending = self.operation_pending();
         ui.horizontal_wrapped(|ui| {
-            let can_prepare = !self.busy && !self.drives.is_empty();
+            let can_prepare = !pending && !self.drives.is_empty();
             if ui
                 .add_enabled(can_prepare, egui::Button::new("Prepare update plan"))
                 .clicked()
@@ -521,7 +665,7 @@ impl UpdatePanel {
             }
             if ui
                 .add_enabled(
-                    !self.busy && self.plan.is_some(),
+                    !pending && self.plan.is_some(),
                     egui::Button::new("Clear plan"),
                 )
                 .clicked()
@@ -559,7 +703,7 @@ impl UpdatePanel {
                 });
 
             ui.add_space(4.0);
-            ui.add_enabled_ui(!self.busy, |ui| {
+            ui.add_enabled_ui(!pending, |ui| {
                 ui.checkbox(
                     &mut self.confirm_checked,
                     RichText::new(format!(
@@ -572,7 +716,7 @@ impl UpdatePanel {
             });
             if ui
                 .add_enabled(
-                    !self.busy && self.confirm_checked,
+                    !pending && self.confirm_checked,
                     egui::Button::new("Write UF2 to bootloader"),
                 )
                 .clicked()
@@ -583,7 +727,7 @@ impl UpdatePanel {
                 COLOR_WARN,
                 "No automatic flashing: the copy starts only after this button is clicked with the checkbox ticked.",
             );
-        } else if !self.busy {
+        } else if !pending {
             ui.label("No update plan yet. Inspect the UF2, choose the drive and press \"Prepare update plan\".");
         }
     }
@@ -734,12 +878,12 @@ mod tests {
 
     fn wait_until_idle(panel: &mut UpdatePanel, timeout: Duration) {
         let deadline = Instant::now() + timeout;
-        while panel.is_busy() && Instant::now() < deadline {
+        while panel.is_working() && Instant::now() < deadline {
             panel.tick();
             thread::sleep(Duration::from_millis(5));
         }
         panel.tick();
-        assert!(!panel.is_busy(), "update worker did not finish in time");
+        assert!(!panel.is_working(), "update worker did not finish in time");
     }
 
     #[test]
@@ -769,6 +913,11 @@ mod tests {
         fs::write(&uf2, &bytes).expect("write uf2");
         panel.uf2_path = uf2.display().to_string();
         panel.inspect_choice();
+        assert!(
+            panel.is_working(),
+            "UF2 inspection must run in the background"
+        );
+        wait_until_idle(&mut panel, Duration::from_secs(5));
         let (path, info) = panel.inspected.as_ref().expect("inspected");
         assert_eq!(path, &uf2);
         assert_eq!(info.sha256, sha256_hex(&bytes));
@@ -779,6 +928,7 @@ mod tests {
         // Bad input is rejected without a plan.
         panel.uf2_path = dir.join("missing.uf2").display().to_string();
         panel.inspect_choice();
+        wait_until_idle(&mut panel, Duration::from_secs(5));
         assert!(panel.inspected.is_none());
         assert!(panel.error.is_some());
         assert!(panel.plan.is_none());
@@ -807,6 +957,8 @@ mod tests {
 
         panel.adopt_drives(discover_drives_in(vec![root.clone()]));
         panel.prepare_plan();
+        assert!(panel.is_working(), "planning must run in the background");
+        wait_until_idle(&mut panel, Duration::from_secs(5));
         let plan = panel.plan.as_ref().expect("plan");
         assert_eq!(plan.drive.path, drive.path);
         assert_eq!(plan.destination, root.join("new.uf2"));
@@ -816,6 +968,7 @@ mod tests {
         // Existing destination is refused.
         fs::write(root.join("new.uf2"), b"existing").expect("write existing");
         panel.prepare_plan();
+        wait_until_idle(&mut panel, Duration::from_secs(5));
         assert!(panel.plan.is_none());
         assert!(
             panel
@@ -837,6 +990,7 @@ mod tests {
         panel.backup_dir = dir.join("backups").display().to_string();
         panel.adopt_drives(discover_drives_in(vec![root.clone()]));
         panel.prepare_plan();
+        wait_until_idle(&mut panel, Duration::from_secs(5));
         assert!(panel.plan.is_some());
 
         assert!(!panel.start_update());
@@ -868,6 +1022,7 @@ mod tests {
         panel.backup_dir = backup_dir.display().to_string();
         panel.adopt_drives(discover_drives_in(vec![root.clone()]));
         panel.prepare_plan();
+        wait_until_idle(&mut panel, Duration::from_secs(5));
         assert!(panel.plan.is_some());
         assert_eq!(
             panel.plan.as_ref().and_then(UpdatePlan::backup_hint),
@@ -932,6 +1087,7 @@ mod tests {
         panel.backup_dir = dir.join("backups").display().to_string();
         panel.adopt_drives(discover_drives_in(vec![root.clone()]));
         panel.prepare_plan();
+        wait_until_idle(&mut panel, Duration::from_secs(5));
         assert!(panel.plan.is_some());
 
         // Remove the previous firmware after planning so the backup step fails.
@@ -953,6 +1109,58 @@ mod tests {
         );
         assert!(panel.log.iter().any(|line| line.contains("Update failed")));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scan_runs_in_background_and_unlocks_ui() {
+        let mut panel = UpdatePanel::new();
+        panel.scan_drives();
+        assert!(panel.is_working());
+        wait_until_idle(&mut panel, Duration::from_secs(10));
+        assert!(panel.error.is_none(), "{:?}", panel.error);
+        assert!(!panel.wants_repaint());
+    }
+
+    #[test]
+    fn worker_disconnect_clears_busy_write_and_reports_error() {
+        let mut panel = UpdatePanel::new();
+        let (sender, receiver) = mpsc::channel();
+        drop(sender);
+        panel.worker = Some(UpdateWorker { receiver });
+        panel.busy = true;
+        panel.tick();
+        assert!(!panel.busy);
+        assert!(panel.worker.is_none());
+        assert!(!panel.wants_repaint());
+        assert!(matches!(
+            panel.last_outcome,
+            Some(Err(ref message)) if message.contains("stopped unexpectedly")
+        ));
+        assert!(
+            panel
+                .log
+                .iter()
+                .any(|line| line.contains("stopped unexpectedly"))
+        );
+    }
+
+    #[test]
+    fn worker_disconnect_during_scan_reports_error_and_unlocks_ui() {
+        let mut panel = UpdatePanel::new();
+        let (sender, receiver) = mpsc::channel();
+        drop(sender);
+        panel.worker = Some(UpdateWorker { receiver });
+        panel.pending_op = Some(PendingOp::Scan);
+        panel.tick();
+        assert!(panel.pending_op.is_none());
+        assert!(panel.worker.is_none());
+        assert!(!panel.wants_repaint());
+        assert!(
+            panel
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("stopped unexpectedly"))
+        );
     }
 
     #[test]
