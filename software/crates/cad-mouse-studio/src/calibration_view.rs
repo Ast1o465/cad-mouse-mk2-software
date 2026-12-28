@@ -516,6 +516,10 @@ struct RestoreOp {
     /// When set, the Abort phase is cleaning up after an error; otherwise it
     /// is cleaning up after a user cancellation.
     after_error: Option<String>,
+    /// True when COMMIT may have reached the device but no valid outcome was
+    /// observed (timeout/cancel/protocol/write failure). Abort completion then
+    /// must not claim the previous calibration is still in use.
+    commit_outcome_uncertain: bool,
     cancel_requested: bool,
 }
 
@@ -1051,6 +1055,7 @@ impl CalibrationPanel {
             plan,
             phase: RestorePhase::RecheckStatus,
             after_error: None,
+            commit_outcome_uncertain: false,
             cancel_requested: false,
         };
         self.last_error = None;
@@ -1132,6 +1137,24 @@ impl CalibrationPanel {
         serial.send_cadm(CadmRequest::Confirmed(Command::CalStageAbort));
         self.status_message = status;
         self.op = Some(Operation::Restore(op));
+    }
+
+    /// Ends a restore whose COMMIT may or may not have succeeded. Stale
+    /// calibration status/cache is invalidated and a read-only refresh is
+    /// requested so the device's actual calibration identity is shown.
+    fn finish_unknown_commit(&mut self, serial: &mut SerialPanel, detail: String) {
+        self.cached_current = None;
+        self.clear_preview();
+        self.cal_status = None;
+        self.op = None;
+        self.last_error = Some(detail);
+        let refreshed = self.start_refresh(serial, true);
+        self.status_message = if refreshed {
+            "Restore COMMIT outcome is unknown. Refreshing device status...".to_owned()
+        } else {
+            "Restore COMMIT outcome is unknown; refresh device status (CAL STATUS) before retrying."
+                .to_owned()
+        };
     }
 }
 
@@ -1547,7 +1570,17 @@ impl CalibrationPanel {
                     };
                 }
                 RestorePhase::Abort => {
-                    if let Some(error) = op.after_error {
+                    if op.commit_outcome_uncertain {
+                        let base = op
+                            .after_error
+                            .unwrap_or_else(|| "Restore COMMIT outcome is unknown".to_owned());
+                        self.finish_unknown_commit(
+                            serial,
+                            format!(
+                                "{base}. CAL STAGE ABORT completed, but that does not confirm whether COMMIT succeeded; verify the refreshed CAL STATUS before retrying."
+                            ),
+                        );
+                    } else if let Some(error) = op.after_error {
                         self.finish_error(format!(
                             "{error}. Staging was aborted; the previous calibration remains in use."
                         ));
@@ -1570,6 +1603,7 @@ impl CalibrationPanel {
                         FailureKind::Timeout
                             | FailureKind::Cancelled
                             | FailureKind::ProtocolViolation
+                            | FailureKind::WriteFailed
                     );
                     if uncertain {
                         self.send_restore_abort(
@@ -1601,13 +1635,36 @@ impl CalibrationPanel {
                     );
                 }
                 RestorePhase::Commit => {
-                    self.send_restore_abort(
-                        serial,
-                        op,
-                        Some(format!("Restore failed during CAL STAGE COMMIT: {message}")),
-                        "Restore failed while committing; aborting staging (CAL STAGE ABORT)..."
-                            .to_owned(),
+                    let uncertain = matches!(
+                        kind,
+                        FailureKind::Timeout
+                            | FailureKind::Cancelled
+                            | FailureKind::ProtocolViolation
+                            | FailureKind::WriteFailed
                     );
+                    if uncertain {
+                        let mut op = op;
+                        op.commit_outcome_uncertain = true;
+                        self.send_restore_abort(
+                            serial,
+                            op,
+                            Some(format!(
+                                "Restore failed during CAL STAGE COMMIT: {message}. The COMMIT outcome is unknown: the device may hold either the restored calibration or the previous one"
+                            )),
+                            "Restore: COMMIT outcome unknown; sending CAL STAGE ABORT to clear staging..."
+                                .to_owned(),
+                        );
+                    } else {
+                        self.send_restore_abort(
+                            serial,
+                            op,
+                            Some(format!(
+                                "Restore failed during CAL STAGE COMMIT: {message}"
+                            )),
+                            "Restore failed while committing; aborting staging (CAL STAGE ABORT)..."
+                                .to_owned(),
+                        );
+                    }
                 }
                 RestorePhase::Abort => {
                     let prefix = match &op.after_error {
@@ -1622,7 +1679,16 @@ impl CalibrationPanel {
                         "{prefix}. The staging file may remain active on the device until its 30 s idle timeout; do not retry the restore until it expires or the device is reset."
                     );
                     self.warning = Some(text.clone());
-                    self.finish_error(text);
+                    if op.commit_outcome_uncertain {
+                        self.finish_unknown_commit(
+                            serial,
+                            format!(
+                                "{prefix}. The COMMIT outcome is unknown: the device may hold either the restored calibration or the previous one; verify the refreshed CAL STATUS before retrying."
+                            ),
+                        );
+                    } else {
+                        self.finish_error(text);
+                    }
                 }
             },
         }
@@ -1642,13 +1708,13 @@ impl CalibrationPanel {
             }
             Terminal::Failure { message, kind } => {
                 let text = match kind {
-                    FailureKind::DeviceError | FailureKind::Rejected | FailureKind::WriteFailed => {
+                    FailureKind::DeviceError | FailureKind::Rejected => {
                         format!(
                             "CAL START was not accepted: {message}. The device calibration was not changed by the host."
                         )
                     }
                     _ => format!(
-                        "CAL START outcome is unknown: {message}. Refresh device status before retrying."
+                        "CAL START outcome is unknown: {message}. The device may have started calibration; refresh device status before retrying."
                     ),
                 };
                 self.finish_error(text);
@@ -2720,6 +2786,7 @@ mod tests {
             plan,
             phase: RestorePhase::RecheckStatus,
             after_error: None,
+            commit_outcome_uncertain: false,
             cancel_requested: false,
         };
         let mut panel = CalibrationPanel::new();
@@ -2976,5 +3043,213 @@ mod tests {
 
         drop(serial);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn restore_op_for_test(image: Vec<u8>, phase: RestorePhase) -> RestoreOp {
+        let plan = build_restore_plan(&image).expect("restore plan");
+        RestoreOp {
+            image,
+            preview_identity: CalibrationIdentity::from_bytes(&sample_image(36)),
+            plan,
+            phase,
+            after_error: None,
+            commit_outcome_uncertain: false,
+            cancel_requested: false,
+        }
+    }
+
+    #[test]
+    fn restore_begin_write_failure_is_uncertain_and_sends_abort() {
+        let image = sample_image(20);
+        let op = restore_op_for_test(image, RestorePhase::Begin);
+        let begin_cmd = op.plan.commands[0].clone();
+        let mut panel = CalibrationPanel::new();
+        panel.connected = true;
+        let _ctx = egui::Context::default();
+        let mut serial = SerialPanel::new(&_ctx, true);
+
+        panel.handle_restore(
+            &mut serial,
+            op,
+            CadmEvent::WriteFailed {
+                command: begin_cmd,
+                reason: "port write failed after line queued".to_owned(),
+            },
+        );
+        let Some(Operation::Restore(op)) = panel.op.take() else {
+            panic!("expected restore abort phase");
+        };
+        assert_eq!(op.phase, RestorePhase::Abort);
+        assert!(
+            op.after_error
+                .as_deref()
+                .is_some_and(|e| e.contains("uncertain"))
+        );
+        assert!(panel.status_message.contains("BEGIN outcome uncertain"));
+
+        panel.handle_restore(
+            &mut serial,
+            op,
+            CadmEvent::Reply {
+                reply: Reply {
+                    seq: 1,
+                    command: Command::CalStageAbort,
+                    fields: Default::default(),
+                },
+                elapsed_ms: 1,
+            },
+        );
+        assert!(panel.op.is_none());
+        let error = panel.last_error.as_deref().expect("error detail");
+        assert!(error.contains("outcome is uncertain"), "{error}");
+        assert!(
+            error.contains("previous calibration remains in use"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn restore_commit_uncertain_failure_refreshes_status_without_claiming_old_calibration() {
+        let image = sample_image(20);
+        let op = restore_op_for_test(image, RestorePhase::Commit);
+        let commit_cmd = op.plan.commands.last().cloned().expect("commit command");
+        let mut panel = CalibrationPanel::new();
+        panel.connected = true;
+        let old = sample_image(36);
+        panel.cal_status = Some(cal_status_for(true, &old));
+        panel.cached_current = Some(old);
+        let _ctx = egui::Context::default();
+        let mut serial = SerialPanel::new(&_ctx, true);
+
+        panel.handle_restore(
+            &mut serial,
+            op,
+            CadmEvent::WriteFailed {
+                command: commit_cmd,
+                reason: "write timed out".to_owned(),
+            },
+        );
+        let Some(Operation::Restore(op)) = panel.op.take() else {
+            panic!("expected restore abort phase");
+        };
+        assert_eq!(op.phase, RestorePhase::Abort);
+        assert!(op.commit_outcome_uncertain);
+        assert!(panel.status_message.contains("COMMIT outcome unknown"));
+
+        panel.handle_restore(
+            &mut serial,
+            op,
+            CadmEvent::Reply {
+                reply: Reply {
+                    seq: 1,
+                    command: Command::CalStageAbort,
+                    fields: Default::default(),
+                },
+                elapsed_ms: 1,
+            },
+        );
+        assert!(panel.cached_current.is_none());
+        assert!(panel.cal_status.is_none());
+        assert!(panel.preview.is_none());
+        let error = panel.last_error.as_deref().expect("error detail");
+        assert!(error.contains("COMMIT outcome is unknown"), "{error}");
+        assert!(
+            error.contains("does not confirm whether COMMIT succeeded"),
+            "{error}"
+        );
+        assert!(
+            !error.contains("previous calibration remains in use"),
+            "{error}"
+        );
+        assert!(matches!(
+            panel.op,
+            Some(Operation::Refresh(ref op)) if op.preserve_message
+        ));
+        assert!(
+            panel
+                .status_message
+                .contains("Restore COMMIT outcome is unknown")
+        );
+        assert!(
+            panel
+                .status_message
+                .ends_with("Refreshing device status...")
+        );
+    }
+
+    #[test]
+    fn restore_commit_definitive_rejection_keeps_previous_calibration_wording() {
+        use cad_mouse_core::proto_client::DeviceError;
+
+        let image = sample_image(20);
+        let op = restore_op_for_test(image, RestorePhase::Commit);
+        let mut panel = CalibrationPanel::new();
+        panel.connected = true;
+        let _ctx = egui::Context::default();
+        let mut serial = SerialPanel::new(&_ctx, true);
+
+        panel.handle_restore(
+            &mut serial,
+            op,
+            CadmEvent::DeviceError {
+                error: DeviceError {
+                    seq: 1,
+                    code: "commit_failed".to_owned(),
+                    detail: "staging invalid".to_owned(),
+                },
+                elapsed_ms: 1,
+            },
+        );
+        let Some(Operation::Restore(op)) = panel.op.take() else {
+            panic!("expected restore abort phase");
+        };
+        assert_eq!(op.phase, RestorePhase::Abort);
+        assert!(!op.commit_outcome_uncertain);
+        assert!(
+            op.after_error
+                .as_deref()
+                .is_some_and(|e| e.contains("CAL STAGE COMMIT"))
+        );
+
+        panel.handle_restore(
+            &mut serial,
+            op,
+            CadmEvent::Reply {
+                reply: Reply {
+                    seq: 2,
+                    command: Command::CalStageAbort,
+                    fields: Default::default(),
+                },
+                elapsed_ms: 1,
+            },
+        );
+        assert!(panel.op.is_none());
+        let error = panel.last_error.as_deref().expect("error detail");
+        assert!(
+            error.contains("previous calibration remains in use"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn cal_start_write_failure_reports_unknown_outcome() {
+        let mut panel = CalibrationPanel::new();
+        panel.connected = true;
+        let _ctx = egui::Context::default();
+        let mut serial = SerialPanel::new(&_ctx, true);
+
+        panel.handle_cal_start(
+            &mut serial,
+            CalStartOp,
+            CadmEvent::WriteFailed {
+                command: Command::CalStart,
+                reason: "line may have been partially sent".to_owned(),
+            },
+        );
+        assert!(panel.op.is_none());
+        let error = panel.last_error.as_deref().expect("error detail");
+        assert!(error.contains("CAL START outcome is unknown"), "{error}");
+        assert!(error.contains("may have started calibration"), "{error}");
+        assert!(!error.contains("was not accepted"), "{error}");
     }
 }

@@ -480,10 +480,17 @@ its state machine:
   sent via `CadmRequest::Confirmed` (single allowed path). A pre-write cancel sends
   no mutation. A cancel after `BEGIN`/while a `WRITE` is in flight, or any error
   during `WRITE`/`COMMIT`, sends `CAL STAGE ABORT`; an uncertain `BEGIN` outcome
-  also sends `ABORT`, while an explicit `BEGIN` rejection means no stage was
-  opened. A successful commit clears the preview, updates the cached current
-  bytes and refreshes device status; if a subsequent status refresh fails the
-  commit result is kept and a warning is shown.
+  (timeout, cancellation, protocol violation or write failure, since a failed
+  write may still have delivered the line) also sends `ABORT`, while an explicit
+  `BEGIN` rejection or device error means no stage was opened. A successful
+  commit clears the preview, updates the cached current bytes and refreshes
+  device status; if a subsequent status refresh fails the commit result is kept
+  and a warning is shown. If `COMMIT` itself has an uncertain outcome (timeout,
+  cancellation, protocol violation or write failure), abort completion does not
+  claim the previous calibration is in use: stale status/cache/preview are
+  invalidated, device status is refreshed, and the user is told the COMMIT
+  outcome is unknown. Definitive `COMMIT` rejection keeps the previous
+  calibration wording.
 - **Disconnect / cancel safety:** only one operation (`Refresh`, `Backup`,
   `PreviewRestore`, `Restore` or `CalStart`) can be active. A generation change or
   disconnect resets session state. If a restore had progressed past the
@@ -493,7 +500,10 @@ its state machine:
 - **Fresh calibration:** *Start fresh calibration...* opens a separate
   confirmation checkbox dialog; only on confirm is `CAL START` sent via
   `CadmRequest::Confirmed`, followed by a read-only status refresh. Device errors
-  (for example `busy`) and unknown outcomes are reported distinctly.
+  or explicit rejections (for example `busy`) are reported as not accepted;
+  timeout, cancellation, protocol violation and `WriteFailed` (which may occur
+  after the line reached the device) are reported as an unknown outcome that
+  requires a status refresh before retrying.
 
 Automated studio tests cover the sidecar format, backup save/load and overwrite
 protection, tampered/empty/oversized rejection, byte diff and preview comparison,

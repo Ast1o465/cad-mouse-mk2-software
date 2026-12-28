@@ -150,12 +150,21 @@ The **Device & Calibration** tab (`CADM v1` host workflows):
   `CAL STAGE BEGIN`, sequential `CAL STAGE WRITE` chunks and `CAL STAGE COMMIT`
   exclusively as confirmed CADM requests. Cancel before writing sends no
   mutation; cancel or error after staging has begun sends `CAL STAGE ABORT`. A
-  successful commit refreshes status. If the port disconnects mid-stage, or
-  `ABORT` itself fails, a warning notes that the staging file may remain until the
-  firmware's 30 s idle timeout or a device reset.
+  `WriteFailed` for `BEGIN` or `CAL START` is treated as an uncertain outcome
+  (the line may already have reached the device), not as proof it was not sent.
+  A successful commit refreshes status. If `COMMIT` times out, is cancelled,
+  fails to write or has a protocol violation, the host sends `CAL STAGE ABORT`,
+  invalidates stale calibration status/cache, refreshes device status and reports
+  that the COMMIT outcome is unknown instead of claiming the previous calibration
+  is still active; only a definitive rejection keeps that wording. If the port
+  disconnects mid-stage, or `ABORT` itself fails, a warning notes that the
+  staging file may remain until the firmware's 30 s idle timeout or a device
+  reset.
 - **Fresh calibration:** *Start fresh calibration...* opens its own confirmation
   dialog; on confirm it sends `CAL START` as a confirmed request and refreshes
-  status. A busy or rejected device reply is reported without claiming success.
+  status. A busy or rejected device reply is reported without claiming success;
+  timeout, cancellation, protocol violation and write failure are reported as an
+  unknown outcome requiring a status refresh.
 - All operations are serialized (one active operation at a time) and driven by
   typed `CadmEvent` outcomes; device frame errors and invalid/unexpected frames
   are diagnostic and non-terminal. Connecting, starting the app and refreshing
