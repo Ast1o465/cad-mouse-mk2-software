@@ -102,13 +102,15 @@ impl ProfilesPanel {
             return;
         }
         self.last_poll = Some(now);
-        if let Some(application) = foreground_application() {
-            self.observe_foreground(Some(application));
-        }
+        let application = foreground_application();
+        self.observe_foreground(application);
     }
 
     fn observe_foreground(&mut self, application: Option<String>) {
+        // No foreground window (locked desktop, query failure, or a platform
+        // without detection) must not leave a stale application matched forever.
         let Some(application) = application else {
+            self.detected_application = None;
             return;
         };
         let lower = application.to_ascii_lowercase();
@@ -227,6 +229,27 @@ impl ProfilesPanel {
             self.selected = target;
             self.dirty = true;
         }
+    }
+
+    /// Renames the selected profile. If it was the manually active profile
+    /// (names are case-insensitive), `active` follows the new name.
+    fn rename_selected(&mut self, new_name: String) {
+        let Some(profile) = self.store.profiles.get_mut(self.selected) else {
+            return;
+        };
+        if profile.name == new_name {
+            return;
+        }
+        let old_name = std::mem::replace(&mut profile.name, new_name.clone());
+        if self
+            .store
+            .active
+            .as_deref()
+            .is_some_and(|active| active.eq_ignore_ascii_case(&old_name))
+        {
+            self.store.active = Some(new_name);
+        }
+        self.dirty = true;
     }
 
     fn set_selected_applications(&mut self, text: &str) {
@@ -522,19 +545,13 @@ impl ProfilesPanel {
         let selected = self.selected;
 
         ui.separator();
-        let old_name = self.store.profiles[selected].name.clone();
         ui.horizontal(|ui| {
             ui.label("Name:");
-            let response = ui.add(
-                egui::TextEdit::singleline(&mut self.store.profiles[selected].name)
-                    .desired_width(340.0),
-            );
+            let mut edited_name = self.store.profiles[selected].name.clone();
+            let response =
+                ui.add(egui::TextEdit::singleline(&mut edited_name).desired_width(340.0));
             if response.changed() {
-                self.dirty = true;
-                let new_name = self.store.profiles[selected].name.clone();
-                if self.store.active.as_deref() == Some(old_name.as_str()) {
-                    self.store.active = Some(new_name);
-                }
+                self.rename_selected(edited_name);
             }
         });
 
@@ -936,6 +953,62 @@ mod tests {
         panel.reload();
         assert!(panel.store.profiles.is_empty());
         assert!(panel.current_remap().is_identity());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn renaming_active_profile_updates_active_case_insensitively() {
+        let (dir, path) = temp_file("rename_active");
+        let mut panel = ProfilesPanel::with_path(path);
+        panel.new_profile();
+        panel.rename_selected("Blender".to_owned());
+        panel.new_profile();
+        panel.rename_selected("Default".to_owned());
+        panel.store.active = Some("blender".to_owned());
+        panel.selected = 0;
+
+        panel.rename_selected("Blender Pro".to_owned());
+        assert_eq!(panel.store.profiles[0].name, "Blender Pro");
+        assert_eq!(panel.store.active.as_deref(), Some("Blender Pro"));
+        assert!(panel.store.validate().is_ok());
+
+        // Renaming a non-active profile leaves the active selection alone.
+        panel.selected = 1;
+        panel.rename_selected("Fallback".to_owned());
+        assert_eq!(panel.store.active.as_deref(), Some("Blender Pro"));
+        assert!(panel.store.validate().is_ok());
+
+        // The active name is stored and survives a reload.
+        assert!(panel.save(), "{:?}", panel.error);
+        let loaded = ProfilesPanel::with_path(panel.path.clone());
+        assert_eq!(loaded.store.active.as_deref(), Some("Blender Pro"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clearing_foreground_application_clears_stale_detection() {
+        let (dir, path) = temp_file("foreground_clear");
+        let mut panel = ProfilesPanel::with_path(path);
+        panel.new_profile();
+        panel.rename_selected("Blender".to_owned());
+        panel.store.profiles[0].applications = vec!["blender.exe".to_owned()];
+        panel.store.active = Some("Blender".to_owned());
+        panel.observe_foreground(Some("blender.exe".to_owned()));
+        assert_eq!(panel.detected_application.as_deref(), Some("blender.exe"));
+
+        panel.observe_foreground(None);
+        assert!(panel.detected_application.is_none());
+        let resolved = panel
+            .store
+            .resolve(panel.detected_application.as_deref())
+            .map(|(profile, reason)| (profile.name.as_str(), reason));
+        assert_eq!(resolved, Some(("Blender", ResolveReason::Manual)));
+
+        panel.observe_foreground(Some("blender.exe".to_owned()));
+        if let Some(own) = panel.own_process.clone() {
+            panel.observe_foreground(Some(own));
+        }
+        assert_eq!(panel.detected_application.as_deref(), Some("blender.exe"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

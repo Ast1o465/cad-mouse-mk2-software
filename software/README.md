@@ -285,19 +285,24 @@ firmware changes):
   auto-switch is enabled; otherwise the manually selected profile (which is
   also the fallback) applies. With no profile the identity mapping applies.
   Foreground detection is implemented on Windows via Win32; on other platforms
-  the last detected application stays unavailable and profiles are selected
-  manually. The studio's own window is ignored so it does not overwrite the
-  last external foreground application.
+  detection stays unavailable and profiles are selected manually. When no
+  foreground window can be queried, the last detected application is cleared
+  instead of staying matched forever. The studio's own window is ignored so it
+  does not overwrite the last external foreground application.
 - **Editor:** create/duplicate/delete/reorder profiles, edit name and
   application patterns (one per line; duplicating a profile copies its remap
   but clears application patterns so the copy stays valid and patterns can be
   assigned uniquely), choose source/invert per output axis,
   apply presets (Identity, Swap X/Y + invert Y, Invert X/Y/Z, Invert rotations,
-  Invert all), Save profiles and Reload from disk. Unsaved edits apply in memory
-  and are marked as unsaved. An invalid store (empty/duplicate names, duplicate
-  patterns, path separators or whitespace in patterns, too many profiles, wrong
-  schema version, missing active profile) is rejected before writing and leaves
-  the file untouched; saves write a sibling `.tmp` file and rename it into place.
+  Invert all), Save profiles and Reload from disk. Generated names (new,
+  duplicate, suffixed) are clamped to 64 characters and trimmed. Renaming the
+  manually active profile updates `active` case-insensitively. Unsaved edits
+  apply in memory and are marked as unsaved. An invalid store (empty/duplicate
+  names, duplicate patterns, path separators or whitespace in patterns, too
+  many profiles, wrong schema version, missing active profile) is rejected
+  before writing and leaves the file untouched; saves write a uniquely named
+  sibling temp file opened with `create_new`, sync it, and rename it into place.
+  Loading refuses files larger than 1 MiB.
 - **Scope/safety:** the non-identity mapping is applied only to the HID Monitor
   axis bars (with a visible "Host profile active" note), the live 3D pose trail
   and the LED live preview. Raw HID report bytes and the raw report list, raw

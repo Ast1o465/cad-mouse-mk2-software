@@ -39,6 +39,8 @@ pub const MAX_PROFILE_NAME_LEN: usize = 64;
 pub const MAX_PATTERN_LEN: usize = 128;
 /// Number of HID axes (X, Y, Z, RX, RY, RZ).
 pub const AXIS_COUNT: usize = 6;
+/// Maximum accepted size of a profiles JSON file on disk.
+pub const MAX_PROFILES_FILE_BYTES: u64 = 1024 * 1024;
 
 /// Errors produced by the axis remapping helpers.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -375,20 +377,41 @@ impl ProfileStore {
         Ok(())
     }
 
-    /// Returns a profile name that is not yet used, based on `base`.
+    /// Returns a profile name that is not yet used, based on `base`, and that
+    /// always satisfies the name validation rules (length, trimming).
     pub fn unique_name(&self, base: &str) -> String {
         let base = base.trim();
         let base = if base.is_empty() { "Profile" } else { base };
-        if self.profile(base).is_none() {
-            return base.to_owned();
+        let base = truncate_name(base, MAX_PROFILE_NAME_LEN);
+        if self.profile(&base).is_none() {
+            return base;
         }
         for suffix in 2..=u32::MAX {
-            let candidate = format!("{base} {suffix}");
+            let suffix_text = format!(" {suffix}");
+            let suffix_len = suffix_text.chars().count();
+            let Some(stem_limit) = MAX_PROFILE_NAME_LEN.checked_sub(suffix_len) else {
+                continue;
+            };
+            let stem = truncate_name(&base, stem_limit);
+            let candidate = format!("{stem}{suffix_text}");
             if self.profile(&candidate).is_none() {
                 return candidate;
             }
         }
-        base.to_owned()
+        base
+    }
+}
+
+/// Truncates `text` to at most `max_chars` characters and removes trailing
+/// whitespace so the result is a valid profile name stem. Falls back to
+/// `"Profile"` if nothing remains.
+fn truncate_name(text: &str, max_chars: usize) -> String {
+    let truncated: String = text.chars().take(max_chars).collect();
+    let trimmed = truncated.trim_end();
+    if trimmed.is_empty() {
+        "Profile".chars().take(max_chars).collect()
+    } else {
+        trimmed.to_owned()
     }
 }
 
@@ -526,6 +549,10 @@ pub enum ProfileFileError {
         path: PathBuf,
         source: std::io::Error,
     },
+    #[error(
+        "profiles file {path} is {size} bytes; maximum supported is {MAX_PROFILES_FILE_BYTES} bytes"
+    )]
+    TooLarge { path: PathBuf, size: u64 },
     #[error("failed to write profiles file {path}: {source}")]
     Write {
         path: PathBuf,
@@ -540,14 +567,55 @@ pub enum ProfileFileError {
     Invalid { path: PathBuf, source: ProfileError },
 }
 
-/// Loads and validates a profiles file.
-pub fn load_profiles(path: &Path) -> Result<ProfileStore, ProfileFileError> {
-    let text = std::fs::read_to_string(path).map_err(|source| ProfileFileError::Read {
+/// Reads a profiles file with a hard byte limit.
+fn read_profiles_file(path: &Path) -> Result<Option<Vec<u8>>, ProfileFileError> {
+    use std::io::Read;
+
+    let file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(source) => {
+            return Err(ProfileFileError::Read {
+                path: path.to_path_buf(),
+                source,
+            });
+        }
+    };
+    let metadata = file.metadata().map_err(|source| ProfileFileError::Read {
         path: path.to_path_buf(),
         source,
     })?;
+    if metadata.is_dir() {
+        return Err(ProfileFileError::Read {
+            path: path.to_path_buf(),
+            source: std::io::Error::new(std::io::ErrorKind::InvalidInput, "is a directory"),
+        });
+    }
+    if metadata.len() > MAX_PROFILES_FILE_BYTES {
+        return Err(ProfileFileError::TooLarge {
+            path: path.to_path_buf(),
+            size: metadata.len(),
+        });
+    }
+    let mut bytes = Vec::with_capacity(metadata.len().min(64 * 1024) as usize);
+    file.take(MAX_PROFILES_FILE_BYTES.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|source| ProfileFileError::Read {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    if bytes.len() as u64 > MAX_PROFILES_FILE_BYTES {
+        return Err(ProfileFileError::TooLarge {
+            path: path.to_path_buf(),
+            size: bytes.len() as u64,
+        });
+    }
+    Ok(Some(bytes))
+}
+
+fn parse_profiles_bytes(path: &Path, bytes: &[u8]) -> Result<ProfileStore, ProfileFileError> {
     let store: ProfileStore =
-        serde_json::from_str(&text).map_err(|source| ProfileFileError::Json {
+        serde_json::from_slice(bytes).map_err(|source| ProfileFileError::Json {
             path: path.to_path_buf(),
             source,
         })?;
@@ -560,34 +628,32 @@ pub fn load_profiles(path: &Path) -> Result<ProfileStore, ProfileFileError> {
     Ok(store)
 }
 
+/// Loads and validates a profiles file.
+pub fn load_profiles(path: &Path) -> Result<ProfileStore, ProfileFileError> {
+    let bytes = read_profiles_file(path)?.ok_or_else(|| ProfileFileError::Read {
+        path: path.to_path_buf(),
+        source: std::io::Error::new(std::io::ErrorKind::NotFound, "file not found"),
+    })?;
+    parse_profiles_bytes(path, &bytes)
+}
+
 /// Loads a profiles file, returning the default (empty) store if it is missing.
 pub fn load_profiles_or_default(path: &Path) -> Result<ProfileStore, ProfileFileError> {
-    match std::fs::read_to_string(path) {
-        Ok(text) => {
-            let store: ProfileStore =
-                serde_json::from_str(&text).map_err(|source| ProfileFileError::Json {
-                    path: path.to_path_buf(),
-                    source,
-                })?;
-            store
-                .validate()
-                .map_err(|source| ProfileFileError::Invalid {
-                    path: path.to_path_buf(),
-                    source,
-                })?;
-            Ok(store)
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(ProfileStore::default()),
-        Err(source) => Err(ProfileFileError::Read {
-            path: path.to_path_buf(),
-            source,
-        }),
+    match read_profiles_file(path)? {
+        Some(bytes) => parse_profiles_bytes(path, &bytes),
+        None => Ok(ProfileStore::default()),
     }
 }
 
-/// Validates and atomically writes a profiles file (create parent directories,
-/// write a sibling temporary file, then rename it over the target).
+/// Validates and atomically writes a profiles file: creates parent
+/// directories, writes and syncs a uniquely named sibling temporary file
+/// opened with `create_new`, then renames it over the target.
 pub fn save_profiles(path: &Path, store: &ProfileStore) -> Result<(), ProfileFileError> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
     store
         .validate()
         .map_err(|source| ProfileFileError::Invalid {
@@ -610,11 +676,60 @@ pub fn save_profiles(path: &Path, store: &ProfileStore) -> Result<(), ProfileFil
             source,
         })?;
     }
-    let temp_path = temporary_path(path);
-    std::fs::write(&temp_path, text.as_bytes()).map_err(|source| ProfileFileError::Write {
-        path: temp_path.clone(),
-        source,
-    })?;
+
+    let file_name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "profiles.json".to_owned());
+    let mut temp_path = None;
+    let mut temp_file = None;
+    for _ in 0..64 {
+        let counter = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let candidate = path.with_file_name(format!(
+            "{file_name}.{}.{}.tmp",
+            std::process::id(),
+            counter
+        ));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => {
+                temp_path = Some(candidate);
+                temp_file = Some(file);
+                break;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(source) => {
+                return Err(ProfileFileError::Write {
+                    path: candidate,
+                    source,
+                });
+            }
+        }
+    }
+    let (Some(temp_path), Some(mut temp_file)) = (temp_path, temp_file) else {
+        return Err(ProfileFileError::Write {
+            path: path.to_path_buf(),
+            source: std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "could not create a temporary profiles file",
+            ),
+        });
+    };
+    if let Err(source) = temp_file
+        .write_all(text.as_bytes())
+        .and_then(|()| temp_file.sync_all())
+    {
+        drop(temp_file);
+        let _ = std::fs::remove_file(&temp_path);
+        return Err(ProfileFileError::Write {
+            path: temp_path,
+            source,
+        });
+    }
+    drop(temp_file);
     if let Err(source) = std::fs::rename(&temp_path, path) {
         let _ = std::fs::remove_file(&temp_path);
         return Err(ProfileFileError::Write {
@@ -622,15 +737,15 @@ pub fn save_profiles(path: &Path, store: &ProfileStore) -> Result<(), ProfileFil
             source,
         });
     }
+    #[cfg(unix)]
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        && let Ok(dir) = std::fs::File::open(parent)
+    {
+        let _ = dir.sync_all();
+    }
     Ok(())
-}
-
-fn temporary_path(path: &Path) -> PathBuf {
-    let file_name = path
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "profiles.json".to_owned());
-    path.with_file_name(format!("{file_name}.tmp"))
 }
 
 impl fmt::Display for ResolveReason {
@@ -899,6 +1014,54 @@ mod tests {
         assert_eq!(store.unique_name("Game"), "Game");
         assert_eq!(store.unique_name("Blender"), "Blender 2");
         assert_eq!(store.unique_name("  "), "Profile");
+    }
+
+    #[test]
+    fn unique_name_stays_within_length_limit() {
+        let mut store = ProfileStore::default();
+        let long = "x".repeat(MAX_PROFILE_NAME_LEN + 20);
+        let first = store.unique_name(&long);
+        assert_eq!(first.chars().count(), MAX_PROFILE_NAME_LEN);
+        store.profiles.push(Profile::new(first.clone()));
+        let second = store.unique_name(&long);
+        assert!(second.chars().count() <= MAX_PROFILE_NAME_LEN, "{second:?}");
+        assert_ne!(second, first);
+        store.profiles.push(Profile::new(second.clone()));
+        assert_eq!(store.validate(), Ok(()));
+
+        // A long base ending in a space must not produce trailing whitespace
+        // after truncation before a suffix is added.
+        let mut spaced = ProfileStore::default();
+        let base = format!("{} tail", "y".repeat(MAX_PROFILE_NAME_LEN - 1));
+        let name = spaced.unique_name(&base);
+        assert!(name.chars().count() <= MAX_PROFILE_NAME_LEN, "{name:?}");
+        assert_eq!(name, name.trim());
+        spaced.profiles.push(Profile::new(name.clone()));
+        let with_suffix = spaced.unique_name(&base);
+        assert!(with_suffix.chars().count() <= MAX_PROFILE_NAME_LEN);
+        assert_eq!(with_suffix, with_suffix.trim());
+        spaced.profiles.push(Profile::new(with_suffix));
+        assert_eq!(spaced.validate(), Ok(()));
+    }
+
+    #[test]
+    fn oversized_profiles_file_is_rejected_without_reading_it_all() {
+        let dir = temp_dir("oversized");
+        let path = dir.join("profiles.json");
+        let file = std::fs::File::create(&path).expect("create oversized file");
+        file.set_len(MAX_PROFILES_FILE_BYTES + 1)
+            .expect("extend oversized file");
+        drop(file);
+
+        assert!(matches!(
+            load_profiles(&path),
+            Err(ProfileFileError::TooLarge { .. })
+        ));
+        assert!(matches!(
+            load_profiles_or_default(&path),
+            Err(ProfileFileError::TooLarge { .. })
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
