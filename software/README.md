@@ -112,7 +112,11 @@ The **Serial & Graphs** tab:
   for the selected 5/10/30 s window;
 - records every received line to a streaming CSV (`time_s,kind,v0..v11,raw_line` under
   `recordings/` by default) and loads recorded CSV files back for timed replay with
-  pause/resume;
+  pause/resume. Recording stops asynchronously (the writer drains, flushes and reports
+  its summary on a later UI tick, never blocking the UI thread on join), and replay CSV
+  loading/parsing also runs on a background thread with safety limits (64 MiB file,
+  1,000,000 rows, 64 KiB per raw line) so the UI stays responsive and oversized files
+  are rejected with a clear error;
 - shows a clear hint when connected but no sample lines arrive (for example if the
   board still runs an older firmware without the `DBG ON/OFF` runtime stream; all
   compile-time `DEBUG_*` switches in `firmware/include/config.h` remain `0`).

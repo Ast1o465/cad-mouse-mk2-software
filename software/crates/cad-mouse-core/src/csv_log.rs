@@ -42,6 +42,25 @@ impl LogRecord {
     }
 }
 
+/// Default safety limits for reading a session CSV into memory.
+pub const DEFAULT_CSV_READ_LIMITS: CsvReadLimits = CsvReadLimits {
+    max_file_bytes: 64 * 1024 * 1024,
+    max_records: 1_000_000,
+    max_raw_bytes: 64 * 1024,
+};
+
+/// Limits applied while reading a session CSV file so a corrupt or hostile
+/// file cannot exhaust memory or block the caller indefinitely.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CsvReadLimits {
+    /// Largest accepted CSV file size in bytes.
+    pub max_file_bytes: u64,
+    /// Largest accepted number of data rows.
+    pub max_records: usize,
+    /// Largest accepted `raw_line` cell length in bytes.
+    pub max_raw_bytes: usize,
+}
+
 /// Errors produced while writing or reading session CSV files.
 #[derive(Debug, Error)]
 pub enum CsvLogError {
@@ -51,6 +70,8 @@ pub enum CsvLogError {
     Io(#[from] std::io::Error),
     #[error("invalid CSV row {row}: {reason}")]
     InvalidRow { row: u64, reason: String },
+    #[error("CSV limit exceeded: {0}")]
+    LimitExceeded(String),
 }
 
 /// Streaming CSV recorder with bounded memory (one row per `write`).
@@ -97,8 +118,28 @@ pub fn write_records_csv(path: impl AsRef<Path>, records: &[LogRecord]) -> Resul
     Ok(())
 }
 
-/// Reads all records from a session CSV file created by [`CsvRecorder`].
+/// Reads all records from a session CSV file created by [`CsvRecorder`],
+/// applying [`DEFAULT_CSV_READ_LIMITS`].
 pub fn read_records_csv(path: impl AsRef<Path>) -> Result<Vec<LogRecord>, CsvLogError> {
+    read_records_csv_with_limits(path, DEFAULT_CSV_READ_LIMITS)
+}
+
+/// Reads all records from a session CSV file while enforcing explicit size,
+/// row-count and raw-line-length limits.
+pub fn read_records_csv_with_limits(
+    path: impl AsRef<Path>,
+    limits: CsvReadLimits,
+) -> Result<Vec<LogRecord>, CsvLogError> {
+    let path = path.as_ref();
+    let metadata = std::fs::metadata(path)?;
+    if metadata.len() > limits.max_file_bytes {
+        return Err(CsvLogError::LimitExceeded(format!(
+            "file is {} bytes, maximum is {} bytes",
+            metadata.len(),
+            limits.max_file_bytes
+        )));
+    }
+
     let mut reader = csv::ReaderBuilder::new()
         .has_headers(true)
         .flexible(false)
@@ -120,6 +161,12 @@ pub fn read_records_csv(path: impl AsRef<Path>) -> Result<Vec<LogRecord>, CsvLog
     let mut records = Vec::new();
     for (index, result) in reader.records().enumerate() {
         let row_number = index as u64 + 2;
+        if records.len() >= limits.max_records {
+            return Err(CsvLogError::LimitExceeded(format!(
+                "more than {} data rows",
+                limits.max_records
+            )));
+        }
         let row = result?;
         if row.len() != HEADER.len() {
             return Err(CsvLogError::InvalidRow {
@@ -140,7 +187,15 @@ pub fn read_records_csv(path: impl AsRef<Path>) -> Result<Vec<LogRecord>, CsvLog
         }
 
         let kind = row[1].trim();
-        let raw = row[HEADER.len() - 1].to_owned();
+        let raw_cell = &row[HEADER.len() - 1];
+        if raw_cell.len() > limits.max_raw_bytes {
+            return Err(CsvLogError::LimitExceeded(format!(
+                "row {row_number} raw_line is {} bytes, maximum is {} bytes",
+                raw_cell.len(),
+                limits.max_raw_bytes
+            )));
+        }
+        let raw = raw_cell.to_owned();
 
         let mut values = Vec::new();
         for column in 2..2 + VALUE_COLUMNS {
@@ -356,5 +411,56 @@ mod tests {
         let error = read_records_csv(&path).expect_err("should reject header");
         std::fs::remove_file(&path).ok();
         assert!(matches!(error, CsvLogError::InvalidRow { row: 0, .. }));
+    }
+
+    #[test]
+    fn read_limits_reject_oversized_files_rows_and_raw_lines() {
+        let records = sample_records();
+        let path = temp_csv_path("limits");
+        write_records_csv(&path, &records).expect("write CSV");
+        let file_len = std::fs::metadata(&path).expect("metadata").len();
+
+        let error = read_records_csv_with_limits(
+            &path,
+            CsvReadLimits {
+                max_file_bytes: file_len - 1,
+                ..DEFAULT_CSV_READ_LIMITS
+            },
+        )
+        .expect_err("oversized file should be rejected");
+        assert!(matches!(error, CsvLogError::LimitExceeded(_)), "{error}");
+
+        let error = read_records_csv_with_limits(
+            &path,
+            CsvReadLimits {
+                max_records: 2,
+                ..DEFAULT_CSV_READ_LIMITS
+            },
+        )
+        .expect_err("too many rows should be rejected");
+        assert!(matches!(error, CsvLogError::LimitExceeded(_)), "{error}");
+
+        let error = read_records_csv_with_limits(
+            &path,
+            CsvReadLimits {
+                max_raw_bytes: 8,
+                ..DEFAULT_CSV_READ_LIMITS
+            },
+        )
+        .expect_err("long raw line should be rejected");
+        assert!(matches!(error, CsvLogError::LimitExceeded(_)), "{error}");
+
+        // Exactly at the limits, the file still reads successfully.
+        let loaded = read_records_csv_with_limits(
+            &path,
+            CsvReadLimits {
+                max_file_bytes: file_len,
+                max_records: records.len(),
+                max_raw_bytes: 1024,
+            },
+        )
+        .expect("within limits");
+        assert_eq!(loaded, records);
+        std::fs::remove_file(&path).ok();
     }
 }

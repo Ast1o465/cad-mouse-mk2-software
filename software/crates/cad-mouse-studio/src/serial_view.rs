@@ -1,8 +1,10 @@
 use std::collections::VecDeque;
 use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use cad_mouse_core::csv_log::{LogRecord, read_records_csv};
+use cad_mouse_core::csv_log::{DEFAULT_CSV_READ_LIMITS, LogRecord, read_records_csv_with_limits};
 use cad_mouse_core::led::{LedMessage, NUM_LEDS, Rgb};
 use cad_mouse_core::log::LogEvent;
 use cad_mouse_core::stats::WindowStats;
@@ -97,6 +99,12 @@ impl CalibrationInfo {
 
 struct RecordingState {
     recorder: Recorder,
+    stopping: bool,
+}
+
+struct ReplayLoad {
+    path: PathBuf,
+    rx: Receiver<Result<Vec<LogRecord>, String>>,
 }
 
 struct ReplayState {
@@ -173,6 +181,8 @@ pub struct SerialPanel {
     recording_message: String,
 
     replay: Option<ReplayState>,
+    replay_loading: Option<ReplayLoad>,
+    pending_replay: Option<String>,
     replay_path: String,
 
     led_messages: VecDeque<LedMessage>,
@@ -222,6 +232,8 @@ impl SerialPanel {
             record_path: default_record_path(),
             recording_message: String::new(),
             replay: None,
+            replay_loading: None,
+            pending_replay: None,
             replay_path: String::new(),
             led_messages: VecDeque::new(),
             latest_led_live: None,
@@ -287,6 +299,7 @@ impl SerialPanel {
         self.connected.is_some()
             || self.is_scanning
             || self.recording.is_some()
+            || self.replay_loading.is_some()
             || self.replay.as_ref().is_some_and(|replay| replay.playing)
     }
 
@@ -297,6 +310,8 @@ impl SerialPanel {
             self.handle_event(event);
         }
 
+        self.poll_recording();
+        self.poll_replay_load(now);
         self.tick_replay(now);
 
         if let Some(replay) = &self.replay {
@@ -490,7 +505,9 @@ impl SerialPanel {
             }
         }
 
-        if let Some(recording) = &self.recording {
+        if let Some(recording) = &self.recording
+            && !recording.stopping
+        {
             recording.recorder.try_record(LogRecord {
                 time_s,
                 event: event.clone(),
@@ -623,7 +640,10 @@ impl SerialPanel {
                 let display = recorder.path().display().to_string();
                 self.recording_message = format!("Recording to {display}...");
                 self.last_error = None;
-                self.recording = Some(RecordingState { recorder });
+                self.recording = Some(RecordingState {
+                    recorder,
+                    stopping: false,
+                });
             }
             Err(err) => {
                 self.recording_message = format!("Could not start recording: {err:#}");
@@ -632,11 +652,35 @@ impl SerialPanel {
         }
     }
 
+    /// Requests the background writer to stop without waiting for disk I/O.
+    /// The summary is collected later from [`SerialPanel::tick`].
     fn stop_recording(&mut self) {
-        let Some(recording) = self.recording.take() else {
+        let Some(recording) = self.recording.as_mut() else {
             return;
         };
-        let summary = recording.recorder.finish();
+        if recording.stopping {
+            return;
+        }
+        recording.stopping = true;
+        recording.recorder.request_stop();
+        let written = recording.recorder.written();
+        self.recording_message = format!("Stopping recording (flushing {written} row(s))...");
+    }
+
+    fn poll_recording(&mut self) {
+        let summary = {
+            let Some(recording) = self.recording.as_mut() else {
+                return;
+            };
+            if !recording.stopping {
+                return;
+            }
+            let Some(summary) = recording.recorder.poll_summary() else {
+                return;
+            };
+            summary
+        };
+        self.recording = None;
         let path_text = summary.path.display().to_string();
         self.replay_path = path_text.clone();
         let mut message = format!(
@@ -658,23 +702,76 @@ impl SerialPanel {
         }
         self.recording_message = message;
         self.record_path = default_record_path();
+        if let Some(path) = self.pending_replay.take() {
+            self.start_replay_loading(path);
+        }
     }
 
-    fn start_replay(&mut self, now: Instant) {
+    fn start_replay(&mut self) {
         let path_text = self.replay_path.trim().to_owned();
         if path_text.is_empty() {
             self.last_error = Some("Enter a CSV path or record a session first.".to_owned());
             return;
         }
+        if self.replay.is_some() || self.replay_loading.is_some() {
+            return;
+        }
+        if self.recording.is_some() {
+            // Wait for the writer to flush before reading the recorded file.
+            self.pending_replay = Some(path_text);
+            self.stop_recording();
+            return;
+        }
+        self.start_replay_loading(path_text);
+    }
+
+    /// Loads and parses a replay CSV on a background thread with core limits.
+    fn start_replay_loading(&mut self, path_text: String) {
         let path = PathBuf::from(&path_text);
-        match read_records_csv(&path) {
+        let thread_path = path.clone();
+        let (tx, rx) = mpsc::channel();
+        let result = thread::Builder::new()
+            .name("cad-mouse-replay-load".to_owned())
+            .spawn(move || {
+                let result = read_records_csv_with_limits(&thread_path, DEFAULT_CSV_READ_LIMITS)
+                    .map_err(|err| err.to_string());
+                let _ = tx.send(result);
+            });
+        match result {
+            Ok(_) => {
+                self.replay_loading = Some(ReplayLoad { path, rx });
+                self.status_message = format!("Loading {path_text}...");
+                self.last_error = None;
+            }
+            Err(err) => {
+                self.last_error = Some(format!(
+                    "Replay load failed for {path_text}: could not start loader: {err}"
+                ));
+            }
+        }
+    }
+
+    /// Polls the background replay loader; never blocks the UI thread.
+    fn poll_replay_load(&mut self, now: Instant) {
+        let Some(load) = self.replay_loading.as_ref() else {
+            return;
+        };
+        let outcome = match load.rx.try_recv() {
+            Ok(outcome) => outcome,
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => {
+                Err("loader thread stopped without a result".to_owned())
+            }
+        };
+        let path = load.path.clone();
+        self.replay_loading = None;
+        let path_text = path.display().to_string();
+        match outcome {
             Ok(records) => {
                 if records.is_empty() {
+                    self.status_message = "Replay load failed.".to_owned();
                     self.last_error = Some(format!("CSV file {path_text} has no records."));
                     return;
-                }
-                if self.recording.is_some() {
-                    self.stop_recording();
                 }
                 if self.connected.is_some() {
                     self.worker.close();
@@ -693,12 +790,13 @@ impl SerialPanel {
                     started: now,
                     offset: 0.0,
                     playing: true,
-                    path: path.clone(),
+                    path,
                 });
                 self.status_message = format!("Replaying {path_text} ({total} line(s))...");
                 self.last_error = None;
             }
             Err(err) => {
+                self.status_message = "Replay load failed.".to_owned();
                 self.last_error = Some(format!("Replay load failed for {path_text}: {err}"));
             }
         }
@@ -947,16 +1045,25 @@ impl SerialPanel {
                     .desired_width(360.0)
                     .hint_text("recordings/session_....csv"),
             );
-            if self.recording.is_none() {
-                if ui.button("Record").clicked() {
-                    start_recording = true;
+            match &self.recording {
+                None => {
+                    if ui.button("Record").clicked() {
+                        start_recording = true;
+                    }
                 }
-            } else if ui.button("Stop recording").clicked() {
-                stop_recording = true;
+                Some(recording) if recording.stopping => {
+                    ui.label("Stopping...");
+                }
+                Some(_) => {
+                    if ui.button("Stop recording").clicked() {
+                        stop_recording = true;
+                    }
+                }
             }
             if let Some(recording) = &self.recording {
                 ui.monospace(format!(
-                    "{} row(s) written, {} dropped -> {}",
+                    "{}{} row(s) written, {} dropped -> {}",
+                    if recording.stopping { "stopping; " } else { "" },
                     recording.recorder.written(),
                     recording.recorder.dropped(),
                     recording.recorder.path().display()
@@ -976,16 +1083,22 @@ impl SerialPanel {
         // CSV replay row.
         let mut start_replay = false;
         let mut stop_replay = false;
+        let replay_busy = self.replay.is_some() || self.replay_loading.is_some();
         ui.horizontal(|ui| {
             ui.label("Replay CSV:");
             ui.add_enabled(
-                self.replay.is_none(),
+                !replay_busy,
                 egui::TextEdit::singleline(&mut self.replay_path)
                     .desired_width(360.0)
                     .hint_text("recordings/session_....csv"),
             );
+            let load_label = if self.replay_loading.is_some() {
+                "Loading..."
+            } else {
+                "Load & Replay"
+            };
             if ui
-                .add_enabled(self.replay.is_none(), egui::Button::new("Load & Replay"))
+                .add_enabled(!replay_busy, egui::Button::new(load_label))
                 .clicked()
             {
                 start_replay = true;
@@ -995,7 +1108,7 @@ impl SerialPanel {
             }
         });
         if start_replay {
-            self.start_replay(now);
+            self.start_replay();
         }
         if stop_replay {
             self.stop_replay();
@@ -1306,4 +1419,142 @@ fn render_stat_series<const N: usize>(
                 ui.end_row();
             }
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cad_mouse_core::csv_log::write_records_csv;
+    use cad_mouse_core::log::parse_log_line;
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "cad_mouse_studio_serial_{name}_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    fn pump_until(
+        panel: &mut SerialPanel,
+        deadline: Instant,
+        mut done: impl FnMut(&SerialPanel) -> bool,
+    ) {
+        while !done(panel) {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for async state"
+            );
+            panel.tick(Instant::now());
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn recording_stop_returns_immediately_and_tick_collects_summary() {
+        let dir = temp_dir("recording_async");
+        let path = dir.join("session.csv");
+        let ctx = egui::Context::default();
+        let mut panel = SerialPanel::new(&ctx, true);
+        panel.record_path = path.display().to_string();
+        panel.start_recording();
+        assert!(panel.recording.is_some());
+
+        let raw = "Debug stream: ON";
+        panel.ingest_line(0.0, raw, &parse_log_line(raw), true);
+
+        let started = Instant::now();
+        panel.stop_recording();
+        assert!(
+            started.elapsed() < Duration::from_millis(100),
+            "stop_recording blocked for {:?}",
+            started.elapsed()
+        );
+        assert!(
+            panel
+                .recording
+                .as_ref()
+                .is_some_and(|recording| recording.stopping),
+            "summary must be collected asynchronously on tick"
+        );
+        assert!(panel.recording_message.contains("Stopping recording"));
+        assert!(panel.wants_repaint());
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        pump_until(&mut panel, deadline, |panel| panel.recording.is_none());
+        assert!(
+            panel.recording_message.starts_with("Recorded 1 row(s)"),
+            "{}",
+            panel.recording_message
+        );
+        assert_eq!(panel.replay_path, path.display().to_string());
+        let loaded = cad_mouse_core::csv_log::read_records_csv(&path).expect("read CSV");
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].raw, raw);
+        assert!(panel.last_error.is_none(), "{:?}", panel.last_error);
+
+        drop(panel);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn replay_load_runs_in_background_and_tick_starts_replay() {
+        let dir = temp_dir("replay_async");
+        let path = dir.join("session.csv");
+        let records = vec![
+            LogRecord::from_raw(0.0, "Debug stream: ON"),
+            LogRecord::from_raw(1.0, "Debug stream: OFF"),
+        ];
+        write_records_csv(&path, &records).expect("write CSV");
+
+        let ctx = egui::Context::default();
+        let mut panel = SerialPanel::new(&ctx, true);
+        panel.replay_path = path.display().to_string();
+        panel.start_replay();
+        assert!(
+            panel.replay_loading.is_some(),
+            "CSV load must be scheduled in the background"
+        );
+        assert!(panel.replay.is_none());
+        assert!(panel.wants_repaint());
+        assert!(panel.replay_path.ends_with("session.csv"));
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        pump_until(&mut panel, deadline, |panel| panel.replay.is_some());
+        assert!(panel.replay_loading.is_none());
+        assert!(panel.last_error.is_none(), "{:?}", panel.last_error);
+        let replay = panel.replay.as_ref().expect("replay active");
+        assert_eq!(replay.records, records);
+        assert_eq!(replay.path, path);
+
+        drop(panel);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn replay_load_failure_is_reported_asynchronously() {
+        let dir = temp_dir("replay_missing");
+        let missing = dir.join("missing.csv");
+        let ctx = egui::Context::default();
+        let mut panel = SerialPanel::new(&ctx, true);
+        panel.replay_path = missing.display().to_string();
+        panel.start_replay();
+        assert!(panel.replay_loading.is_some());
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        pump_until(&mut panel, deadline, |panel| {
+            panel.replay_loading.is_none() && panel.last_error.is_some()
+        });
+        assert!(panel.replay.is_none());
+        let error = panel.last_error.as_deref().expect("error");
+        assert!(error.contains("Replay load failed for"), "{error}");
+
+        drop(panel);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
