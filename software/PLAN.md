@@ -450,7 +450,8 @@ firmware backup folder, plan preview, explicit confirmation checkbox,
 background worker with progress bar, timestamped log and error handling; 7 unit
 tests including worker-based confirmed copy and unconfirmed refusal on
 temporary folders. Workspace total at that release: 149 tests (99 core + 50
-studio); after the Phase 5 High review fixes it is 166 tests (102 core + 64
+studio); after the Phase 5 High review fixes it was 166 tests (102 core + 64
+studio), and after the Medium/Low review fixes it is 185 tests (110 core + 75
 studio). No real bootloader drive was written to and no firmware was modified
 or flashed; the workspace version is bumped to `0.6.0`.
 
@@ -628,14 +629,29 @@ invalidate stale calibration cache and refresh status instead of claiming the ol
 calibration remains (`4b2730d`); duplicating a profile clears copied application
 patterns so the store stays valid (`4a89f48`); replay CSV loading and recorder
 stop/shutdown are asynchronous with core CSV limits (64 MiB file, 1,000,000 rows,
-64 KiB raw line) (`0b5b51c`). Workspace is green at 166 tests (102 core + 64
-studio), clippy `-D warnings` and fmt `--check`. Medium/Low review backlog
-(update-helper edge cases, CADM late replies, profile save/rename edge cases,
-calibration backup TOCTOU, replay monotonicity/gaps, HID worker death UX, CI
-workflow and firmware/doc stale references) remains deferred pending direction.
+64 KiB raw line) (`0b5b51c`). Workspace was green at 166 tests (102 core + 64
+studio) after the High fixes.
 
-- Add a CI workflow running `cargo test --workspace`, clippy and fmt checks on
-  Windows/Linux in addition to the release workflow.
+**Status notes (Medium/Low review findings fixed, 2026-12-28):** the update
+helper now validates UF2 family vs bootloader chip, re-checks drive identity
+before writing, refuses a backup folder inside the bootloader drive, streams
+previous-firmware backups with a 16 MiB cap and partial cleanup, runs
+scan/inspect/plan on background workers and reports worker disconnects
+(`91efb7a`); CADM rejects replies arriving at/after `deadline_ms` as late
+(timeout) and clears the pending slot on a device-sent `Command` frame
+(`cf7b093`); profiles clamp generated names to 64 characters, track the active
+profile across case-insensitive renames, clear stale foreground detection,
+save with a unique `create_new` temp file plus sync and refuse files over
+1 MiB (`d7f3040`); calibration backups use `create_new` for image and sidecar
+(failed sidecar write removes the image and partial sidecar) and bound image
+and sidecar reads (`f657445`); CSV loading rejects backwards timestamps and
+`raw_line`/`kind` mismatches, replay shortens gaps over 2 s, and window
+statistics use scaled summation so extreme finite values stay finite
+(`57e0e3e`); HID worker loss is reported with a restart action and duplicate
+Connect requests are ignored while opening (`7eceed2`). CI workflow
+`.github/workflows/ci.yml` runs fmt, clippy `-D warnings` and workspace tests on
+Windows and Linux. Workspace is green at 185 tests (110 core + 75 studio).
+
 - Longer soak runs of the serial debug stream, LED live feed and CADM exchanges
   to confirm bounded memory and no timing stalls on the device.
 - Keep README, `software/PROTOCOL.md`, `software/README.md`, `NOTICE.md` and this
@@ -655,8 +671,8 @@ workflow and firmware/doc stale references) remains deferred pending direction.
    core `firmware_update` + Firmware Update tab, release `0.6.0` version bump)
    are done on 2026-12-27 with no firmware changes, no hardware access and no
    GUI launch required for the automated checks; the workspace builds clean
-   with 166 tests (102 core + 64 studio) after the High review fixes, clippy
-   `-D warnings` and fmt `--check`. Release `v0.6.0` was published
+   with 185 tests (110 core + 75 studio) after the High and Medium/Low review
+   fixes, clippy `-D warnings` and fmt `--check`. Release `v0.6.0` was published
    (<https://github.com/Ast1o465/cad-mouse-mk2-software/releases/tag/v0.6.0>).
    Neither tab has yet been interactively inspected under `--simulate`, and no
    real bootloader drive was written.
