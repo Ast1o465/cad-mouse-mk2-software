@@ -274,38 +274,66 @@ fn io_error(path: &Path, error: io::Error) -> BackupError {
     }
 }
 
-/// True when the target image or its sidecar already exists.
+/// Maximum accepted sidecar file size (`CRC32 XXXXXXXX\n` is 15 bytes).
+const MAX_SIDECAR_BYTES: u64 = 64;
+
+/// True when the target image or its sidecar already exists. This is only a
+/// quick check for the UI; `save_backup` itself opens both files with
+/// `create_new` so a racing file can never be overwritten.
 pub fn backup_target_exists(image_path: &Path) -> bool {
     image_path.exists() || sidecar_path(image_path).exists()
 }
 
-/// Writes a verified backup image and its `.crc32` sidecar. Existing files are
-/// never overwritten, and a failed sidecar write removes the new image again.
+/// Creates a new file (failing with [`BackupError::AlreadyExists`] if it
+/// already exists), writes `bytes`, flushes and syncs it. A partially written
+/// file is removed on error.
+fn write_new_file(path: &Path, bytes: &[u8]) -> Result<(), BackupError> {
+    use std::io::Write;
+
+    let mut file = match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            return Err(BackupError::AlreadyExists {
+                path: path.display().to_string(),
+            });
+        }
+        Err(error) => return Err(io_error(path, error)),
+    };
+    if let Err(error) = file
+        .write_all(bytes)
+        .and_then(|()| file.flush())
+        .and_then(|()| file.sync_all())
+    {
+        drop(file);
+        let _ = fs::remove_file(path);
+        return Err(io_error(path, error));
+    }
+    Ok(())
+}
+
+/// Writes a verified backup image and its `.crc32` sidecar. Both files are
+/// created with `create_new`, so existing files are never overwritten even if
+/// they appear after the UI check. A failed sidecar write removes the new image
+/// (and any partial sidecar) again.
 pub fn save_backup(image_path: &Path, image: &[u8]) -> Result<SavedBackup, BackupError> {
     if image_path.as_os_str().is_empty() {
         return Err(BackupError::EmptyPath);
     }
     let crc = validate_image(image)?;
     let sidecar = sidecar_path(image_path);
-    if image_path.exists() {
-        return Err(BackupError::AlreadyExists {
-            path: image_path.display().to_string(),
-        });
-    }
-    if sidecar.exists() {
-        return Err(BackupError::AlreadyExists {
-            path: sidecar.display().to_string(),
-        });
-    }
     if let Some(parent) = image_path.parent()
         && !parent.as_os_str().is_empty()
     {
         fs::create_dir_all(parent).map_err(|error| io_error(parent, error))?;
     }
-    fs::write(image_path, image).map_err(|error| io_error(image_path, error))?;
-    if let Err(error) = fs::write(&sidecar, format_sidecar(crc)) {
+    write_new_file(image_path, image)?;
+    if let Err(error) = write_new_file(&sidecar, format_sidecar(crc).as_bytes()) {
         let _ = fs::remove_file(image_path);
-        return Err(io_error(&sidecar, error));
+        return Err(error);
     }
     Ok(SavedBackup {
         image_path: image_path.to_path_buf(),
@@ -315,17 +343,47 @@ pub fn save_backup(image_path: &Path, image: &[u8]) -> Result<SavedBackup, Backu
     })
 }
 
+fn read_backup_image(path: &Path) -> Result<Vec<u8>, BackupError> {
+    use std::io::Read;
+
+    let file = match fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) => return Err(io_error(path, error)),
+    };
+    let metadata = file.metadata().map_err(|error| io_error(path, error))?;
+    if metadata.len() > MAX_IMAGE_BYTES as u64 {
+        return Err(BackupError::TooLarge {
+            size: metadata.len(),
+            max: MAX_STAGED_CALIBRATION_BYTES,
+        });
+    }
+    let mut bytes = Vec::with_capacity(metadata.len().min(64 * 1024) as usize);
+    file.take((MAX_IMAGE_BYTES as u64).saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|error| io_error(path, error))?;
+    if bytes.len() > MAX_IMAGE_BYTES {
+        return Err(BackupError::TooLarge {
+            size: bytes.len() as u64,
+            max: MAX_STAGED_CALIBRATION_BYTES,
+        });
+    }
+    Ok(bytes)
+}
+
 /// Loads a backup image, validates its size and requires a matching strict
-/// `.crc32` sidecar.
+/// `.crc32` sidecar. Both reads are bounded (image: `MAX_IMAGE_BYTES`,
+/// sidecar: 64 bytes).
 pub fn load_backup(image_path: &Path) -> Result<LoadedBackup, BackupError> {
+    use std::io::Read;
+
     if image_path.as_os_str().is_empty() {
         return Err(BackupError::EmptyPath);
     }
-    let bytes = fs::read(image_path).map_err(|error| io_error(image_path, error))?;
+    let bytes = read_backup_image(image_path)?;
     let actual = validate_image(&bytes)?;
     let sidecar = sidecar_path(image_path);
-    let sidecar_bytes = match fs::read(&sidecar) {
-        Ok(bytes) => bytes,
+    let sidecar_file = match fs::File::open(&sidecar) {
+        Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             return Err(BackupError::MissingSidecar {
                 path: sidecar.display().to_string(),
@@ -333,6 +391,16 @@ pub fn load_backup(image_path: &Path) -> Result<LoadedBackup, BackupError> {
         }
         Err(error) => return Err(io_error(&sidecar, error)),
     };
+    let mut sidecar_bytes = Vec::new();
+    sidecar_file
+        .take(MAX_SIDECAR_BYTES + 1)
+        .read_to_end(&mut sidecar_bytes)
+        .map_err(|error| io_error(&sidecar, error))?;
+    if sidecar_bytes.len() as u64 > MAX_SIDECAR_BYTES {
+        return Err(BackupError::InvalidSidecar {
+            path: sidecar.display().to_string(),
+        });
+    }
     let sidecar_text =
         std::str::from_utf8(&sidecar_bytes).map_err(|_| BackupError::InvalidSidecar {
             path: sidecar.display().to_string(),
@@ -2486,6 +2554,52 @@ mod tests {
         assert!(matches!(again, Err(BackupError::AlreadyExists { .. })));
         assert_eq!(fs::read(&path).expect("original intact"), image);
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn backup_save_never_overwrites_an_existing_sidecar_or_image() {
+        let dir = temp_dir("no_overwrite");
+        let image = sample_image(36);
+        let path = dir.join("calibration.bin");
+        let sidecar = sidecar_path(&path);
+        fs::write(&sidecar, "keep sidecar").expect("write existing sidecar");
+        let result = save_backup(&path, &image);
+        assert!(matches!(result, Err(BackupError::AlreadyExists { .. })));
+        assert!(
+            !path.exists(),
+            "image must not be created when sidecar exists"
+        );
+        assert_eq!(
+            fs::read_to_string(&sidecar).expect("read sidecar"),
+            "keep sidecar"
+        );
+
+        fs::remove_file(&sidecar).expect("remove sidecar");
+        fs::write(&path, "keep image").expect("write existing image");
+        let result = save_backup(&path, &image);
+        assert!(matches!(result, Err(BackupError::AlreadyExists { .. })));
+        assert_eq!(fs::read_to_string(&path).expect("read image"), "keep image");
+        assert!(
+            !sidecar.exists(),
+            "sidecar must not be created when image exists"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn backup_load_rejects_oversized_sidecar() {
+        let dir = temp_dir("sidecar_size");
+        let image = sample_image(36);
+        let path = dir.join("calibration.bin");
+        let saved = save_backup(&path, &image).expect("save backup");
+        let mut huge = format_sidecar(saved.crc32);
+        huge.push_str(&" ".repeat(MAX_SIDECAR_BYTES as usize));
+        fs::write(&saved.sidecar_path, huge).expect("write oversized sidecar");
+        assert!(matches!(
+            load_backup(&path),
+            Err(BackupError::InvalidSidecar { .. })
+        ));
         let _ = fs::remove_dir_all(&dir);
     }
 

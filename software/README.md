@@ -137,11 +137,12 @@ The **Device & Calibration** tab (`CADM v1` host workflows):
 - **Verified backup:** *Backup calibration* reads the calibration in sequential
   `CAL READ` chunks, reassembles and verifies byte count/CRC-32 against
   `CAL STATUS`, then saves the image and a strict sidecar
-  (`<image path>.crc32` containing `CRC32 <8 uppercase hex>\n`). Existing files are
-  never overwritten, and nothing is written when cancelled or when verification
-  fails.
+  (`<image path>.crc32` containing `CRC32 <8 uppercase hex>\n`). Both files are
+  opened with `create_new` and synced, so existing files are never overwritten
+  (a failed sidecar write removes the new image and partial sidecar), and
+  nothing is written when cancelled or when verification fails.
 - **Restore preview:** *Validate & preview* checks the backup path, image size
-  (`1..=4096` bytes), matching `.crc32` sidecar and image CRC-32 locally before
+  (`1..=4096` bytes), matching `.crc32` sidecar (bounded read, max 64 bytes) and image CRC-32 locally before
   contacting the device. It then compares the file with a fresh `CAL STATUS`
   (presence, byte count, size delta, CRC-32 equality and a byte-level diff when
   the current bytes are cached from a backup). Tampered, missing-sidecar or
