@@ -188,8 +188,10 @@ The **LED Lighting** tab (**LED Lighting Studio**):
   Button / Power. Every action has its own enabled toggle, mode, spinner submode,
   direction, color, `step1`/`step2` timing, repeats, explicit brightness override
   (0 = inherit global) and *Preview in Ring* / *Test on Mouse* / *Copy to All
-  Buttons* buttons. `Wake` and `Sleep` also honor their `step1_ms` as fade
-  duration and are triggered live on the mouse via `LED TEST`.
+  Buttons* buttons. `Wake` and `Sleep` edit their fade duration as the action's
+  `step1_ms`, are triggered live on the mouse via `LED TEST`, and their local
+  *Preview in Ring* plays the fade (including the default `Sleep` action with
+  mode OFF).
 - **Profiles and device commands:** `Live apply` (debounced ≈60 ms while
   connected), *Read from Mouse*, *Apply Now*, *Save to Flash* (persists to
   `/led_config.bin`), *Reload Flash*, *Reset Defaults*, confirmed *Factory
@@ -386,9 +388,12 @@ last `2 × step1`; Blinking `repeats × (step1 + step2)` starting on; Pulse
 `repeats × 8 × step1`; Rainbow and Wave `repeats × 32 × step1`. `Wake` fades the
 ring in to its configured color/brightness over the `Wake` action's `step1_ms`
 (fallback `fade_on_ms`) and `Sleep` fades the current output to black over the
-`Sleep` action's `step1_ms` (fallback `fade_off_ms`); if `Wake`/`Sleep` is
-disabled, wake applies the running mode immediately and sleep switches off
-immediately. Without a saved `/led_config.bin`, the defaults from
+`Sleep` action's `step1_ms` (fallback `fade_off_ms`); if `Wake` is disabled or
+mode OFF, wake applies the running mode immediately, and if `Sleep` is disabled,
+sleep switches off immediately (`Sleep` with mode OFF still fades to black and
+can be previewed). The legacy `fade_on_ms`/`fade_off_ms` config fields remain for
+protocol compatibility and zero-duration fallback; the UI edits the action fade
+durations on the Actions tab. Without a saved `/led_config.bin`, the defaults from
 `firmware/include/config.h` are used, preserving the original LED behavior
 (D1–D8 orientation, colors, input glow in Solid/Custom modes).
 

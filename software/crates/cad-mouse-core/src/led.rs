@@ -307,6 +307,10 @@ impl LedAction {
                 | Self::BtnCombo
         )
     }
+
+    pub const fn is_power_transition(self) -> bool {
+        matches!(self, Self::Wake | Self::Sleep)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -390,6 +394,32 @@ impl ActionAnim {
     /// Exact one-shot duration in seconds (see [`Self::preview_duration_ms`]).
     pub fn preview_duration_s(self) -> f32 {
         self.preview_duration_ms() as f32 / 1000.0
+    }
+
+    /// Preview duration for a concrete action. Wake and Sleep are power
+    /// transitions whose `step1_ms` is the fade duration (falling back to the
+    /// config `fade_on_ms` / `fade_off_ms` only when `step1_ms == 0`, matching
+    /// firmware `fade_on()` / `fade_off()`).
+    pub fn action_preview_duration_ms(self, action: LedAction, config: &LedConfig) -> u64 {
+        match action {
+            LedAction::Wake => u64::from(if self.step1_ms != 0 {
+                self.step1_ms
+            } else {
+                config.fade_on_ms
+            })
+            .max(1),
+            LedAction::Sleep => u64::from(if self.step1_ms != 0 {
+                self.step1_ms
+            } else {
+                config.fade_off_ms
+            })
+            .max(1),
+            _ => self.preview_duration_ms(),
+        }
+    }
+
+    pub fn action_preview_duration_s(self, action: LedAction, config: &LedConfig) -> f32 {
+        self.action_preview_duration_ms(action, config) as f32 / 1000.0
     }
 }
 
@@ -1102,6 +1132,94 @@ pub fn sample_ring_colors(
     )
 }
 
+/// True when an action can be shown in the local ring preview. Wake and Sleep
+/// are power transitions: Sleep with mode OFF still fades to black, while a
+/// disabled action is rejected by firmware.
+pub fn action_preview_playable(action: LedAction, anim: ActionAnim) -> bool {
+    anim.enabled && (action.is_power_transition() || anim.mode != LedMode::Off)
+}
+
+/// Renders an action preview in the ring, modelling Wake/Sleep fades exactly
+/// like firmware `fade_on()` / `fade_off()` instead of sampling the action's
+/// mode directly.
+pub fn sample_action_preview_colors(
+    config: &LedConfig,
+    t_s: f64,
+    inputs: PreviewInputs,
+    action: LedAction,
+    anim: ActionAnim,
+    elapsed_s: f64,
+) -> [Rgb; NUM_LEDS] {
+    if !action.is_power_transition() {
+        return sample_ring_colors(config, t_s, inputs, Some((anim, elapsed_s)));
+    }
+    if !anim.enabled {
+        return [Rgb::BLACK; NUM_LEDS];
+    }
+    let duration_ms = anim.action_preview_duration_ms(action, config).max(1);
+    let elapsed_ms = (elapsed_s.max(0.0) * 1000.0) as u64;
+    let progress = (elapsed_ms as f64 / duration_ms as f64).clamp(0.0, 1.0) as f32;
+
+    match action {
+        LedAction::Wake => {
+            // Firmware `fade_on()` skips the fade when the wake animation is
+            // mode OFF and applies the running mode directly.
+            if anim.mode == LedMode::Off {
+                return sample_ring_colors(config, t_s, inputs, None);
+            }
+            let target = build_action_fade_target(config, anim);
+            let mut out = [Rgb::BLACK; NUM_LEDS];
+            for (i, slot) in out.iter_mut().enumerate() {
+                *slot = Rgb::BLACK.lerp(target[i], progress);
+            }
+            out
+        }
+        LedAction::Sleep => {
+            // Firmware `fade_off()` snapshots the currently displayed ring and
+            // fades it to black. Reconstruct the running frame at preview start.
+            let start_t = (t_s - elapsed_s).max(0.0);
+            let start = sample_ring_colors(config, start_t, inputs, None);
+            let mut out = [Rgb::BLACK; NUM_LEDS];
+            for (i, slot) in out.iter_mut().enumerate() {
+                *slot = start[i].lerp(Rgb::BLACK, progress);
+            }
+            out
+        }
+        _ => unreachable!(),
+    }
+}
+
+/// Target frame used by firmware `build_anim_target_rgb()` for power fades.
+fn build_action_fade_target(config: &LedConfig, anim: ActionAnim) -> [Rgb; NUM_LEDS] {
+    let bri = if anim.brightness == 0 {
+        config.brightness
+    } else {
+        anim.brightness
+    };
+    let mode = if anim.mode == LedMode::Blinking {
+        LedMode::Solid
+    } else {
+        anim.mode
+    };
+    let submode = if mode == LedMode::Spinner && anim.submode == LedSubMode::None {
+        LedSubMode::SpinnerFull
+    } else {
+        anim.submode
+    };
+    sample_mode_colors(
+        mode,
+        submode,
+        anim.clockwise,
+        anim.color,
+        config.color2,
+        bri,
+        anim.step1_ms.max(10),
+        anim.step2_ms.max(10),
+        &config.pixels,
+        0.0,
+    )
+}
+
 fn sample_custom_pixels(pixels: &[LedPixel; NUM_LEDS], global_bri: u8) -> [Rgb; NUM_LEDS] {
     let mut out = [Rgb::BLACK; NUM_LEDS];
     for (i, slot) in out.iter_mut().enumerate() {
@@ -1748,6 +1866,128 @@ mod tests {
         let mut off = base;
         off.mode = LedMode::Off;
         assert_eq!(off.preview_duration_ms(), 400);
+    }
+
+    #[test]
+    fn power_action_preview_duration_uses_action_fade_and_config_fallback() {
+        let mut cfg = LedConfig::factory_default();
+        cfg.fade_on_ms = 700;
+        cfg.fade_off_ms = 900;
+        cfg.input_glow_enabled = false;
+        cfg.enabled = true;
+        cfg.mode = LedMode::Solid;
+        cfg.color = Rgb::WHITE;
+        cfg.brightness = 255;
+
+        let mut anim = ActionAnim::new(
+            true,
+            LedMode::Solid,
+            LedSubMode::None,
+            true,
+            0xFFFFFF,
+            1200,
+            200,
+            1,
+        );
+        assert_eq!(anim.action_preview_duration_ms(LedAction::Wake, &cfg), 1200);
+        assert_eq!(anim.action_preview_duration_s(LedAction::Wake, &cfg), 1.2);
+        assert_eq!(
+            anim.action_preview_duration_ms(LedAction::Sleep, &cfg),
+            1200
+        );
+
+        anim.step1_ms = 0;
+        assert_eq!(anim.action_preview_duration_ms(LedAction::Wake, &cfg), 700);
+        assert_eq!(anim.action_preview_duration_ms(LedAction::Sleep, &cfg), 900);
+        // Non-power actions keep the regular one-shot preview duration.
+        assert_eq!(
+            anim.action_preview_duration_ms(LedAction::Boot, &cfg),
+            anim.preview_duration_ms()
+        );
+    }
+
+    #[test]
+    fn power_action_preview_models_wake_and_sleep_fades() {
+        let mut cfg = LedConfig::factory_default();
+        cfg.input_glow_enabled = false;
+        cfg.enabled = true;
+        cfg.mode = LedMode::Solid;
+        cfg.color = Rgb::from_hex_u32(0xFFFFFF);
+        cfg.brightness = 255;
+        let inputs = PreviewInputs::default();
+
+        let mut wake = ActionAnim::new(
+            true,
+            LedMode::Solid,
+            LedSubMode::None,
+            true,
+            0xFFFFFF,
+            1000,
+            200,
+            1,
+        );
+        let at = |elapsed: f64| {
+            sample_action_preview_colors(&cfg, elapsed, inputs, LedAction::Wake, wake, elapsed)
+        };
+        assert_eq!(at(0.0), [Rgb::BLACK; NUM_LEDS]);
+        assert_eq!(at(0.5), [Rgb::new(128, 128, 128); NUM_LEDS]);
+        assert_eq!(at(1.0), [Rgb::WHITE; NUM_LEDS]);
+
+        // Default Sleep action is enabled with mode OFF and still fades out.
+        let mut sleep = ActionAnim::new(
+            true,
+            LedMode::Off,
+            LedSubMode::None,
+            true,
+            0x000000,
+            1000,
+            200,
+            1,
+        );
+        assert!(action_preview_playable(LedAction::Sleep, sleep));
+        let at = |elapsed: f64| {
+            sample_action_preview_colors(&cfg, elapsed, inputs, LedAction::Sleep, sleep, elapsed)
+        };
+        assert_eq!(at(0.0), [Rgb::WHITE; NUM_LEDS]);
+        assert_eq!(at(0.5), [Rgb::new(128, 128, 128); NUM_LEDS]);
+        assert_eq!(at(1.0), [Rgb::BLACK; NUM_LEDS]);
+
+        // Disabled actions and non-power OFF actions cannot be previewed.
+        wake.enabled = false;
+        assert!(!action_preview_playable(LedAction::Wake, wake));
+        walk_mode_off_preview_check(&cfg, inputs);
+        sleep.enabled = false;
+        assert!(!action_preview_playable(LedAction::Sleep, sleep));
+    }
+
+    fn walk_mode_off_preview_check(cfg: &LedConfig, inputs: PreviewInputs) {
+        let off = ActionAnim::new(
+            true,
+            LedMode::Off,
+            LedSubMode::None,
+            true,
+            0x000000,
+            500,
+            500,
+            1,
+        );
+        assert!(!action_preview_playable(LedAction::Boot, off));
+        // Wake with mode OFF applies the running mode instead of fading.
+        let wake = ActionAnim::new(
+            true,
+            LedMode::Off,
+            LedSubMode::None,
+            true,
+            0x000000,
+            500,
+            500,
+            1,
+        );
+        assert!(action_preview_playable(LedAction::Wake, wake));
+        assert_eq!(
+            sample_action_preview_colors(cfg, 0.0, inputs, LedAction::Wake, wake, 0.25),
+            [Rgb::WHITE; NUM_LEDS]
+        );
     }
 
     #[test]

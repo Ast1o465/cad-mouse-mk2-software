@@ -3,8 +3,9 @@ use std::time::{Duration, Instant};
 
 use cad_mouse_core::led::{
     ACTION_COUNT, ActionAnim, LED_DIRECTIONS, LED_PRESETS, LedAction, LedConfig, LedInfo,
-    LedMessage, LedMode, LedSubMode, NUM_LEDS, PreviewInputs, Rgb, format_all_pixels_cmd,
-    format_preview_cmd, format_test_action_cmd, format_watch_cmd, sample_ring_colors,
+    LedMessage, LedMode, LedSubMode, NUM_LEDS, PreviewInputs, Rgb, action_preview_playable,
+    format_all_pixels_cmd, format_preview_cmd, format_test_action_cmd, format_watch_cmd,
+    sample_action_preview_colors, sample_ring_colors,
 };
 use eframe::egui::{self, Color32, Pos2, RichText, Sense, Stroke, StrokeKind, Vec2};
 
@@ -28,6 +29,7 @@ enum LedSubTab {
 
 struct ActivePreview {
     anim: ActionAnim,
+    action: Option<LedAction>,
     label: String,
     started: Instant,
     duration: Duration,
@@ -56,6 +58,7 @@ pub struct LedPanel {
     synced_with_device: bool,
     syncing: bool,
     sync_started: Option<Instant>,
+    sync_completed: bool,
     watch_registered: bool,
     last_debug_stream_on: bool,
     live_active: bool,
@@ -111,6 +114,7 @@ impl LedPanel {
             synced_with_device: false,
             syncing: false,
             sync_started: None,
+            sync_completed: false,
             watch_registered: false,
             last_debug_stream_on: false,
             live_active: false,
@@ -144,27 +148,29 @@ impl LedPanel {
     fn begin_sync(&mut self, now: Instant) {
         self.syncing = true;
         self.sync_started = Some(now);
+        self.sync_completed = false;
     }
 
     pub fn tick(&mut self, now: Instant, serial: &mut SerialPanel) {
         let conn_gen = serial.connection_generation();
         if serial.is_connected() && conn_gen != self.last_conn_gen {
             self.last_conn_gen = conn_gen;
-            self.synced_with_device = false;
-            self.fw_info = None;
-            self.clear_dirty();
-            self.refresh_hex_buffers();
-            self.begin_sync(now);
-            self.live_active = false;
-            self.last_debug_stream_on = false;
-            self.watch_registered = true;
+            self.begin_connection_sync(now);
             serial.send_command("LED INFO\n");
             serial.send_command("LED GET\n");
             serial.send_command(format_watch_cmd(true));
-            self.set_status(
-                "Connected. Reading LED configuration from mouse...",
-                COLOR_WARN,
-            );
+            let status = if self.has_pending_changes() {
+                (
+                    "Connected. Reading LED configuration (keeping unsent local edits)...",
+                    COLOR_WARN,
+                )
+            } else {
+                (
+                    "Connected. Reading LED configuration from mouse...",
+                    COLOR_WARN,
+                )
+            };
+            self.set_status(status.0, status.1);
         } else if !serial.is_connected()
             && (self.synced_with_device
                 || self.syncing
@@ -178,6 +184,7 @@ impl LedPanel {
             self.watch_registered = false;
             self.last_debug_stream_on = false;
             self.live_active = false;
+            self.sync_completed = false;
             self.set_status(
                 "Serial disconnected. Offline preview active.",
                 Color32::GRAY,
@@ -228,11 +235,26 @@ impl LedPanel {
             && serial.is_connected()
             && !self.syncing
             && self.has_pending_changes()
-            && now.saturating_duration_since(self.last_live_send) >= LIVE_DEBOUNCE
+            && (self.sync_completed
+                || now.saturating_duration_since(self.last_live_send) >= LIVE_DEBOUNCE)
         {
             self.flush_dirty(serial);
+            self.sync_completed = false;
             self.last_live_send = now;
         }
+    }
+
+    fn begin_connection_sync(&mut self, now: Instant) {
+        self.synced_with_device = false;
+        self.fw_info = None;
+        // Keep offline edits marked dirty. Incoming snapshot fields skip dirty
+        // entries and tick() flushes them once the snapshot finishes.
+        self.refresh_hex_buffers_respecting_dirty();
+        self.sync_completed = false;
+        self.begin_sync(now);
+        self.live_active = false;
+        self.last_debug_stream_on = false;
+        self.watch_registered = true;
     }
 
     fn has_pending_changes(&self) -> bool {
@@ -317,6 +339,7 @@ impl LedPanel {
                 self.sync_started = None;
                 self.synced_with_device = true;
                 self.refresh_hex_buffers_respecting_dirty();
+                self.sync_completed = self.has_pending_changes();
                 if self.has_pending_changes() {
                     self.set_status(
                         "Synced LED configuration from mouse (keeping unsent local edits).",
@@ -405,9 +428,20 @@ impl LedPanel {
     fn start_preview(&mut self, anim: ActionAnim, label: impl Into<String>) {
         self.active_preview = Some(ActivePreview {
             anim,
+            action: None,
             label: label.into(),
             started: Instant::now(),
             duration: Duration::from_millis(anim.preview_duration_ms()),
+        });
+    }
+
+    fn start_action_preview(&mut self, action: LedAction, anim: ActionAnim, label: &str) {
+        self.active_preview = Some(ActivePreview {
+            anim,
+            action: Some(action),
+            label: label.to_owned(),
+            started: Instant::now(),
+            duration: Duration::from_millis(anim.action_preview_duration_ms(action, &self.config)),
         });
     }
 
@@ -686,8 +720,21 @@ impl LedPanel {
             )
         });
 
-        let colors = live_colors
-            .unwrap_or_else(|| sample_ring_colors(&self.config, t_s, inputs, override_anim));
+        let colors = live_colors.unwrap_or_else(|| {
+            if let Some(preview) = &self.active_preview
+                && let Some(action) = preview.action
+            {
+                return sample_action_preview_colors(
+                    &self.config,
+                    t_s,
+                    inputs,
+                    action,
+                    preview.anim,
+                    now.saturating_duration_since(preview.started).as_secs_f64(),
+                );
+            }
+            sample_ring_colors(&self.config, t_s, inputs, override_anim)
+        });
 
         // Draw interactive circular LED ring matching hardware layout (D1 at 11 o'clock CCW)
         let size = Vec2::splat(300.0);
@@ -1007,18 +1054,13 @@ impl LedPanel {
 
         ui.separator();
         ui.label(RichText::new("Power transitions").strong());
-        ui.horizontal(|ui| {
-            ui.label("Fade-on on wake (ms):");
-            changed |= ui
-                .add(egui::Slider::new(&mut self.config.fade_on_ms, 0..=10000))
-                .changed();
-        });
-        ui.horizontal(|ui| {
-            ui.label("Fade-off on sleep (ms):");
-            changed |= ui
-                .add(egui::Slider::new(&mut self.config.fade_off_ms, 0..=10000))
-                .changed();
-        });
+        ui.label(
+            RichText::new(
+                "Wake/Sleep fade durations are edited on the Actions tab (per-action fade duration). The legacy fade_on/fade_off fields are only a firmware fallback when an action duration is 0.",
+            )
+            .small()
+            .weak(),
+        );
 
         ui.add_space(8.0);
         let preview_mode = if self.config.custom_leds_enabled {
@@ -1441,7 +1483,14 @@ impl LedPanel {
             }
 
             ui.add_space(4.0);
-            if matches!(
+            if action.is_power_transition() {
+                ui.horizontal(|ui| {
+                    ui.label("Fade duration (ms):");
+                    changed |= ui
+                        .add(egui::Slider::new(&mut a.step1_ms, 10..=5000).logarithmic(true))
+                        .changed();
+                });
+            } else if matches!(
                 a.mode,
                 LedMode::Blinking
                     | LedMode::Pulse
@@ -1508,15 +1557,15 @@ impl LedPanel {
         ui.add_space(8.0);
         let current_anim = self.config.actions[idx];
         ui.horizontal_wrapped(|ui| {
-            let preview_playable = current_anim.enabled && current_anim.mode != LedMode::Off;
+            let preview_playable = action_preview_playable(action, current_anim);
             if ui
                 .add_enabled(preview_playable, egui::Button::new("Preview in Ring"))
                 .on_disabled_hover_text(
-                    "Firmware rejects previews for disabled actions or mode OFF.",
+                    "Firmware rejects previews for disabled actions or mode OFF (except Sleep, which still fades out).",
                 )
                 .clicked()
             {
-                self.start_preview(current_anim, action.label());
+                self.start_action_preview(action, current_anim, action.label());
             }
             if ui
                 .add_enabled(
@@ -1539,7 +1588,7 @@ impl LedPanel {
             ui.label(
                 RichText::new(format!(
                     "Ring duration: {:.2}s",
-                    current_anim.preview_duration_s()
+                    current_anim.action_preview_duration_s(action, &self.config)
                 ))
                 .small()
                 .weak(),
@@ -1613,4 +1662,105 @@ fn edit_rgb_color(ui: &mut egui::Ui, id_salt: &str, color: &mut Rgb, hex_buf: &m
     });
 
     changed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cad_mouse_core::led::{LedCfgFields, LedPixel};
+
+    fn cfg_fields() -> LedCfgFields {
+        let mut cfg = LedConfig::factory_default();
+        cfg.mode = LedMode::Solid;
+        cfg.step1_ms = 123;
+        cfg.color = Rgb::new(10, 20, 30);
+        match cad_mouse_core::led::parse_led_line(
+            &cfg.format_set_cmd().replace("LED SET ", "LED CFG "),
+        ) {
+            Some(LedMessage::Cfg(fields)) => fields,
+            other => panic!("expected LED CFG, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn reconnecting_preserves_offline_dirty_edits_and_skips_snapshot_fields() {
+        let mut panel = LedPanel::new();
+        panel.config.mode = LedMode::Blinking;
+        panel.config.step1_ms = 777;
+        panel.config.color = Rgb::new(1, 2, 3);
+        panel.dirty_cfg = true;
+        panel.config.pixels[2].color = Rgb::new(4, 5, 6);
+        panel.dirty_pixels[2] = true;
+        panel.config.actions[12].step1_ms = 4321;
+        panel.dirty_actions[12] = true;
+
+        panel.begin_connection_sync(Instant::now());
+        assert!(panel.dirty_cfg);
+        assert!(panel.dirty_pixels[2]);
+        assert!(panel.dirty_actions[12]);
+        assert!(panel.syncing);
+
+        // Incoming snapshot must not overwrite dirty entries.
+        panel.handle_led_message(LedMessage::Cfg(cfg_fields()));
+        assert_eq!(panel.config.mode, LedMode::Blinking);
+        assert_eq!(panel.config.step1_ms, 777);
+        assert_eq!(panel.config.color, Rgb::new(1, 2, 3));
+
+        panel.handle_led_message(LedMessage::Pix {
+            index: 2,
+            pixel: LedPixel {
+                enabled: true,
+                color: Rgb::new(9, 9, 9),
+                brightness: 255,
+            },
+        });
+        assert_eq!(panel.config.pixels[2].color, Rgb::new(4, 5, 6));
+
+        // Clean fields still follow the device snapshot.
+        panel.handle_led_message(LedMessage::Pix {
+            index: 3,
+            pixel: LedPixel {
+                enabled: true,
+                color: Rgb::new(7, 8, 9),
+                brightness: 255,
+            },
+        });
+        assert_eq!(panel.config.pixels[3].color, Rgb::new(7, 8, 9));
+
+        // Act snapshot for a clean action applies, dirty action stays local.
+        let anim = ActionAnim::new(
+            true,
+            LedMode::Pulse,
+            LedSubMode::None,
+            true,
+            0x112233,
+            250,
+            250,
+            1,
+        );
+        panel.handle_led_message(LedMessage::Act {
+            action_id: 12,
+            anim,
+        });
+        assert_eq!(panel.config.actions[12].step1_ms, 4321);
+        panel.handle_led_message(LedMessage::Act { action_id: 0, anim });
+        assert_eq!(panel.config.actions[0], anim);
+
+        panel.handle_led_message(LedMessage::End);
+        assert!(!panel.syncing);
+        assert!(panel.synced_with_device);
+        assert!(panel.sync_completed);
+        assert!(panel.has_pending_changes());
+        assert!(panel.status_text.contains("keeping unsent local edits"));
+    }
+
+    #[test]
+    fn action_preview_playability_matches_firmware_power_rules() {
+        let sleep = ActionAnim::new(true, LedMode::Off, LedSubMode::None, true, 0, 2000, 200, 1);
+        assert!(action_preview_playable(LedAction::Sleep, sleep));
+        let mut other = sleep;
+        assert!(!action_preview_playable(LedAction::Boot, other));
+        other.enabled = false;
+        assert!(!action_preview_playable(LedAction::Sleep, other));
+    }
 }
