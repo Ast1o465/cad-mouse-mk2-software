@@ -1,4 +1,5 @@
 use std::collections::VecDeque;
+use std::sync::mpsc::TryRecvError;
 use std::time::{Duration, Instant};
 
 use cad_mouse_core::hid::{
@@ -62,6 +63,10 @@ pub struct CadMouseStudioApp {
     devices: Vec<HidDeviceSummary>,
     selected_device: usize,
     connected: Option<HidDeviceSummary>,
+    /// A `Connect` command is in flight and no `Connected`/error reply arrived yet.
+    connecting: bool,
+    /// The HID worker thread exited (initialization failure, panic or channel close).
+    worker_dead: bool,
     is_scanning: bool,
     initial_scan_handled: bool,
     axes: AxesReport,
@@ -109,6 +114,8 @@ impl CadMouseStudioApp {
             devices: Vec::new(),
             selected_device: 0,
             connected: None,
+            connecting: false,
+            worker_dead: false,
             is_scanning: true,
             initial_scan_handled: false,
             axes: AxesReport::default(),
@@ -125,15 +132,81 @@ impl CadMouseStudioApp {
     }
 
     fn refresh(&mut self) {
+        if self.worker_dead {
+            return;
+        }
         self.is_scanning = true;
         self.last_error = None;
         self.status_message = "Scanning for HID Multi-axis Controller devices...".to_owned();
         self.worker.refresh();
     }
 
+    /// Requests opening `path`. While a connect is already in flight the
+    /// request is ignored so a double click cannot queue two opens and produce
+    /// a spurious "Already connected" error after the first succeeds.
+    fn begin_connect(&mut self, path: Vec<u8>, display_name: &str) -> bool {
+        if self.worker_dead || self.connected.is_some() || self.connecting {
+            return false;
+        }
+        self.connecting = true;
+        self.last_error = None;
+        self.status_message = format!("Opening {display_name}...");
+        self.worker.connect(path);
+        true
+    }
+
+    fn clear_hid_data(&mut self) {
+        self.axes = AxesReport::default();
+        self.buttons = ButtonsReport::default();
+        self.axes_times.clear();
+        self.button_times.clear();
+        self.raw_reports.clear();
+        self.total_reports = 0;
+        self.parse_errors = 0;
+        self.last_report_at = None;
+    }
+
+    fn handle_worker_disconnected(&mut self) {
+        if self.worker_dead {
+            return;
+        }
+        self.worker_dead = true;
+        self.connecting = false;
+        self.is_scanning = false;
+        self.connected = None;
+        self.clear_hid_data();
+        self.status_message =
+            "HID worker stopped. Press Restart HID worker to try again.".to_owned();
+        if self.last_error.is_none() {
+            self.last_error =
+                Some("HID worker stopped unexpectedly without reporting a result.".to_owned());
+        }
+    }
+
+    fn restart_worker(&mut self, ctx: &egui::Context) {
+        self.worker = if self.simulated {
+            HidWorker::spawn_simulated(ctx.clone())
+        } else {
+            HidWorker::spawn(ctx.clone())
+        };
+        self.worker_dead = false;
+        self.connecting = false;
+        self.connected = None;
+        self.clear_hid_data();
+        self.initial_scan_handled = false;
+        self.refresh();
+    }
+
     fn drain_events(&mut self) {
-        while let Ok(event) = self.worker.try_recv() {
-            self.handle_event(event);
+        loop {
+            match self.worker.try_recv() {
+                Ok(event) => self.handle_event(event),
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    self.handle_worker_disconnected();
+                    break;
+                }
+            }
         }
     }
 
@@ -156,7 +229,7 @@ impl CadMouseStudioApp {
                     })
                     .unwrap_or(0);
 
-                if self.connected.is_none() {
+                if self.connected.is_none() && !self.connecting {
                     if self.devices.is_empty() {
                         self.status_message =
                             "No matching HID device found. Connect CAD Mouse MK2 and press Refresh."
@@ -177,41 +250,31 @@ impl CadMouseStudioApp {
                         .filter(|device| device.descriptor_matches)
                         .collect();
                     if verified.len() == 1 {
-                        let device = verified[0];
+                        let device = verified[0].clone();
                         self.selected_device = self
                             .devices
                             .iter()
                             .position(|candidate| candidate.path == device.path)
                             .unwrap_or(0);
-                        self.last_error = None;
-                        self.status_message = format!("Opening {}...", device.display_name());
-                        self.worker.connect(device.path.clone());
+                        let display_name = device.display_name();
+                        self.begin_connect(device.path, &display_name);
                     }
                 }
             }
             HidEvent::Connected(device) => {
+                if self.worker_dead {
+                    return;
+                }
+                self.connecting = false;
                 self.connected = Some(device.clone());
                 self.status_message = format!("Connected to {}", device.display_name());
                 self.last_error = None;
-                self.axes = AxesReport::default();
-                self.buttons = ButtonsReport::default();
-                self.axes_times.clear();
-                self.button_times.clear();
-                self.raw_reports.clear();
-                self.total_reports = 0;
-                self.parse_errors = 0;
-                self.last_report_at = None;
+                self.clear_hid_data();
             }
             HidEvent::Disconnected { reason } => {
+                self.connecting = false;
                 self.connected = None;
-                self.axes = AxesReport::default();
-                self.buttons = ButtonsReport::default();
-                self.axes_times.clear();
-                self.button_times.clear();
-                self.raw_reports.clear();
-                self.total_reports = 0;
-                self.parse_errors = 0;
-                self.last_report_at = None;
+                self.clear_hid_data();
                 match reason {
                     Some(reason) => {
                         self.status_message = "Device disconnected.".to_owned();
@@ -253,6 +316,7 @@ impl CadMouseStudioApp {
             }
             HidEvent::Error(message) => {
                 self.is_scanning = false;
+                self.connecting = false;
                 self.last_error = Some(message);
             }
         }
@@ -281,30 +345,42 @@ impl CadMouseStudioApp {
                     }
                 });
 
-            if ui
-                .add_enabled(!self.is_scanning, egui::Button::new("Refresh"))
-                .clicked()
-            {
-                self.refresh();
-            }
-
-            if self.connected.is_some() {
-                if ui.button("Disconnect").clicked() {
-                    self.worker.disconnect();
+            if self.worker_dead {
+                if ui.button("Restart HID worker").clicked() {
+                    self.restart_worker(ui.ctx());
                 }
             } else {
-                let can_connect = self
-                    .devices
-                    .get(self.selected_device)
-                    .is_some_and(|device| device.descriptor_matches);
                 if ui
-                    .add_enabled(can_connect, egui::Button::new("Connect"))
+                    .add_enabled(!self.is_scanning, egui::Button::new("Refresh"))
                     .clicked()
-                    && let Some(device) = self.devices.get(self.selected_device)
                 {
-                    self.last_error = None;
-                    self.status_message = format!("Opening {}...", device.display_name());
-                    self.worker.connect(device.path.clone());
+                    self.refresh();
+                }
+
+                if self.connected.is_some() {
+                    if ui.button("Disconnect").clicked() {
+                        self.worker.disconnect();
+                    }
+                } else {
+                    let can_connect = !self.connecting
+                        && self
+                            .devices
+                            .get(self.selected_device)
+                            .is_some_and(|device| device.descriptor_matches);
+                    let connect_label = if self.connecting {
+                        "Connecting..."
+                    } else {
+                        "Connect"
+                    };
+                    if ui
+                        .add_enabled(can_connect, egui::Button::new(connect_label))
+                        .clicked()
+                        && let Some(device) = self.devices.get(self.selected_device)
+                    {
+                        let path = device.path.clone();
+                        let display_name = device.display_name();
+                        self.begin_connect(path, &display_name);
+                    }
                 }
             }
         });
@@ -344,8 +420,12 @@ impl CadMouseStudioApp {
 
     fn render_status(&self, ui: &mut egui::Ui) {
         ui.horizontal_wrapped(|ui| {
-            let (color, label) = if self.connected.is_some() {
+            let (color, label) = if self.worker_dead {
+                (COLOR_ERROR, "HID worker stopped")
+            } else if self.connected.is_some() {
                 (COLOR_OK, "Connected")
+            } else if self.connecting {
+                (COLOR_WARN, "Connecting")
             } else if self.is_scanning {
                 (COLOR_WARN, "Scanning")
             } else {
@@ -706,4 +786,70 @@ fn button_badge(ui: &mut egui::Ui, name: &str, pressed: bool) {
         (Color32::GRAY, "released")
     };
     ui.colored_label(color, RichText::new(format!("{name}: {state}")).strong());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn simulated_app() -> CadMouseStudioApp {
+        CadMouseStudioApp::new(
+            &egui::Context::default(),
+            StartupOptions {
+                simulate_hid: true,
+                simulate_serial: false,
+            },
+        )
+    }
+
+    #[test]
+    fn duplicate_connect_requests_are_ignored_while_opening() {
+        let mut app = simulated_app();
+        assert!(app.begin_connect(b"first".to_vec(), "First device"));
+        assert!(app.connecting);
+        assert_eq!(app.status_message, "Opening First device...");
+        assert!(!app.begin_connect(b"second".to_vec(), "Second device"));
+        assert!(app.connecting);
+
+        // A failed open clears the pending state and allows retrying.
+        app.handle_event(HidEvent::Error("Could not open device".to_owned()));
+        assert!(!app.connecting);
+        assert!(app.last_error.is_some());
+        assert!(app.begin_connect(b"first".to_vec(), "First device"));
+        assert!(app.connecting);
+    }
+
+    #[test]
+    fn worker_loss_is_reported_and_restart_recovers() {
+        let ctx = egui::Context::default();
+        let mut app = CadMouseStudioApp::new(
+            &ctx,
+            StartupOptions {
+                simulate_hid: true,
+                simulate_serial: false,
+            },
+        );
+        app.is_scanning = true;
+        app.connecting = true;
+        app.handle_worker_disconnected();
+        assert!(app.worker_dead);
+        assert!(!app.is_scanning);
+        assert!(!app.connecting);
+        assert!(app.connected.is_none());
+        assert!(app.status_message.contains("Restart HID worker"));
+        assert!(
+            app.last_error
+                .as_deref()
+                .is_some_and(|error| error.contains("stopped unexpectedly"))
+        );
+        assert!(!app.begin_connect(b"path".to_vec(), "Device"));
+        app.refresh();
+        assert!(!app.is_scanning);
+
+        app.restart_worker(&ctx);
+        assert!(!app.worker_dead);
+        assert!(app.is_scanning);
+        assert!(app.last_error.is_none());
+        drop(app);
+    }
 }

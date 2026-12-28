@@ -83,7 +83,10 @@ The HID monitor:
   `usage 0x0008`) regardless of VID/PID and verifies that the report descriptor
   defines report IDs `0x01` and `0x03`;
 - auto-connects when exactly one verified device is present; otherwise select a device
-  and press **Connect**, or **Refresh** after plugging the mouse in;
+  and press **Connect**, or **Refresh** after plugging the mouse in; **Connect** is
+  disabled while an open request is in flight so a double click cannot queue two
+  opens, and if the HID worker thread exits unexpectedly the UI reports it, disables
+  connect/refresh and offers **Restart HID worker**;
 - reads reports in a background thread and shows all six axes (`X, Y, Z, RX, RY, RZ`)
   as numbers and bars (full bar = `±350`), button states, report rates, counters and a
   scrolling log of raw report bytes;
