@@ -285,7 +285,9 @@ firmware changes):
   manually. The studio's own window is ignored so it does not overwrite the
   last external foreground application.
 - **Editor:** create/duplicate/delete/reorder profiles, edit name and
-  application patterns (one per line), choose source/invert per output axis,
+  application patterns (one per line; duplicating a profile copies its remap
+  but clears application patterns so the copy stays valid and patterns can be
+  assigned uniquely), choose source/invert per output axis,
   apply presets (Identity, Swap X/Y + invert Y, Invert X/Y/Z, Invert rotations,
   Invert all), Save profiles and Reload from disk. Unsaved edits apply in memory
   and are marked as unsaved. An invalid store (empty/duplicate names, duplicate

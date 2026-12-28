@@ -177,11 +177,17 @@ impl ProfilesPanel {
         let base: String = source.name.chars().take(max_base).collect();
         let name = self.store.unique_name(&format!("{base}{suffix}"));
         let mut copy = source;
-        copy.name = name;
+        copy.name = name.clone();
+        // Application patterns must be unique across profiles, so the copy
+        // starts without patterns; the user assigns distinct rules before save.
+        copy.applications.clear();
         self.store.profiles.push(copy);
         self.selected = self.store.profiles.len() - 1;
         self.dirty = true;
         self.error = None;
+        self.status = format!(
+            "Duplicated as '{name}'; application patterns were cleared so the copy stays valid."
+        );
         self.sync_applications_edit();
     }
 
@@ -774,6 +780,46 @@ mod tests {
         assert_eq!(panel.store.profiles.len(), 2);
         assert!(panel.store.active.is_none());
         assert!(panel.dirty);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn duplicating_profile_with_patterns_clears_patterns_and_stays_valid() {
+        let (dir, path) = temp_file("duplicate_patterns");
+        let mut panel = ProfilesPanel::with_path(path.clone());
+
+        panel.new_profile();
+        panel.store.profiles[0].name = "Blender".to_owned();
+        panel.set_selected_applications("blender.exe\n*.blend\n");
+        let remap = AxisRemap::new(
+            [1, 0, 2, 3, 4, 5],
+            [false, true, false, false, false, false],
+        )
+        .expect("swap remap");
+        panel.set_selected_remap(remap);
+        assert!(panel.store.validate().is_ok());
+
+        panel.duplicate_selected();
+        assert_eq!(panel.store.profiles.len(), 2);
+        let copy = &panel.store.profiles[1];
+        assert_eq!(copy.name, "Blender copy");
+        assert!(copy.applications.is_empty());
+        assert_eq!(copy.remap, remap);
+        assert!(panel.applications_edit.trim().is_empty());
+        assert!(panel.dirty);
+        assert!(
+            panel.store.validate().is_ok(),
+            "duplicated store must remain valid: {:?}",
+            panel.store.validate()
+        );
+        assert!(panel.save(), "{:?}", panel.error);
+        assert!(!panel.dirty);
+        let loaded = ProfilesPanel::with_path(path);
+        assert_eq!(loaded.store.profiles.len(), 2);
+        assert_eq!(loaded.store.profiles[1].name, "Blender copy");
+        assert!(loaded.store.profiles[1].applications.is_empty());
+        assert!(loaded.store.profiles[1].remap == remap);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
