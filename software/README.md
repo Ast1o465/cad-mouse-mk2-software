@@ -504,7 +504,7 @@ The versioned protocol for calibration and status operations is specified in
   firmware is flashed, a real board running the current firmware will not answer
   `CADM` queries; the tab reports the read timeout and changes nothing. Existing
   `DBG ...` / `LED ...` behavior is unchanged.
-- Workspace tests: 110 (72 core + 38 studio), all runnable without hardware;
+- Workspace tests: 166 (102 core + 64 studio), all runnable without hardware;
   studio coverage includes an end-to-end simulated-serial calibration state-machine
   test. Interactive GUI acceptance on `--simulate-serial` was performed on
   2026-12-25 (status, verified backup and overwrite refusal, tampered-file

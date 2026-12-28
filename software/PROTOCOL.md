@@ -398,7 +398,7 @@ actual encoded frames: `CAL STATUS` → chunked backup `CAL READ` → verified
 `assemble_backup`; restore planning and confirmed staged upload → verified
 commit; tampered-CRC, incomplete-commit and abort cases all leaving the mock
 device's existing calibration bytes unchanged; and invalid image/backup
-rejection. Workspace total is 110 tests (72 core + 38 studio); the core
+rejection. Workspace total is 166 tests (102 core + 64 studio); the core
 protocol/model tests use mock devices only and no hardware has run the protocol
 yet.
 

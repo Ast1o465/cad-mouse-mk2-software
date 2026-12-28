@@ -449,9 +449,10 @@ Update** tab (`update_view.rs`): manual drive scan, UF2 inspect metadata
 firmware backup folder, plan preview, explicit confirmation checkbox,
 background worker with progress bar, timestamped log and error handling; 7 unit
 tests including worker-based confirmed copy and unconfirmed refusal on
-temporary folders. Workspace total: 149 tests (99 core + 50 studio). No real
-bootloader drive was written to and no firmware was modified or flashed; the
-workspace version is bumped to `0.6.0`.
+temporary folders. Workspace total at that release: 149 tests (99 core + 50
+studio); after the Phase 5 High review fixes it is 166 tests (102 core + 64
+studio). No real bootloader drive was written to and no firmware was modified
+or flashed; the workspace version is bumped to `0.6.0`.
 
 ## Forward development roadmap
 
@@ -604,7 +605,7 @@ confirmation before copying, and never auto-flash on startup/connect. Release
 `0.6.0`.
 
 *Status 2026-12-27: implemented on the PC side (core `firmware_update` + studio
-**Firmware Update** tab, 19 new tests, workspace total 149) with no firmware
+**Firmware Update** tab, 19 new tests, workspace total 149 at that release) with no firmware
 changes and no hardware access. Automated tests run on temporary folders with
 synthetic UF2 blocks; a real bootloader copy and interactive GUI inspection
 remain pending explicit user go-ahead. Workspace version bumped to `0.6.0`.
@@ -615,6 +616,23 @@ Windows/Linux binaries and RP2040/RP2350 UF2 assets (host release; no firmware
 source changes).*
 
 ### Phase 5 — Hardening and maintenance (ongoing)
+
+**Status notes (High review findings fixed, 2026-12-28):** six High findings from
+the read-only code review were fixed in separate commits with regression tests:
+worker `Drop` now drains the bounded event queue before joining (no deadlock on a
+full queue in serial/HID workers, `a0d2f90`); offline LED edits are preserved
+across reconnect while clean fields refresh, and Wake/Sleep fade editing/preview
+matches firmware `fade_on`/`fade_off` (`b220326`); calibration `WriteFailed`
+during `BEGIN`/`CAL START` and uncertain `COMMIT` outcomes report unknown status,
+invalidate stale calibration cache and refresh status instead of claiming the old
+calibration remains (`4b2730d`); duplicating a profile clears copied application
+patterns so the store stays valid (`4a89f48`); replay CSV loading and recorder
+stop/shutdown are asynchronous with core CSV limits (64 MiB file, 1,000,000 rows,
+64 KiB raw line) (`0b5b51c`). Workspace is green at 166 tests (102 core + 64
+studio), clippy `-D warnings` and fmt `--check`. Medium/Low review backlog
+(update-helper edge cases, CADM late replies, profile save/rename edge cases,
+calibration backup TOCTOU, replay monotonicity/gaps, HID worker death UX, CI
+workflow and firmware/doc stale references) remains deferred pending direction.
 
 - Add a CI workflow running `cargo test --workspace`, clippy and fmt checks on
   Windows/Linux in addition to the release workflow.
@@ -637,8 +655,8 @@ source changes).*
    core `firmware_update` + Firmware Update tab, release `0.6.0` version bump)
    are done on 2026-12-27 with no firmware changes, no hardware access and no
    GUI launch required for the automated checks; the workspace builds clean
-   with 149 tests (99 core + 50 studio), clippy `-D warnings` and fmt
-   `--check`. Release `v0.6.0` was published
+   with 166 tests (102 core + 64 studio) after the High review fixes, clippy
+   `-D warnings` and fmt `--check`. Release `v0.6.0` was published
    (<https://github.com/Ast1o465/cad-mouse-mk2-software/releases/tag/v0.6.0>).
    Neither tab has yet been interactively inspected under `--simulate`, and no
    real bootloader drive was written.
