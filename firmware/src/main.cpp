@@ -6,6 +6,8 @@
 #include "config.h"
 
 #include "button_controller.h"
+#include "cadm_protocol.h"
+#include "cadm_protocol_fs.h"
 #include "calibration.h"
 #include "core_mailbox.h"
 #include "dipole_model.h"
@@ -18,6 +20,10 @@
 #include "power_manager.h"
 #include "sleep_controller.h"
 #include "state_machine.h"
+
+#if CADM_PROTOCOL_ENABLE && !DEBUG_STREAM_ENABLE
+#error "CADM_PROTOCOL_ENABLE requires DEBUG_STREAM_ENABLE (the serial command listener)"
+#endif
 
 #if DEBUG_MAIN_SERIAL || DEBUG_STREAM_ENABLE
 #include "helpers.h"
@@ -83,6 +89,12 @@ namespace {
     constexpr size_t kDebugStreamSampleMax = 512;
     constexpr size_t kLedSnapshotCapacity = 1536;
     constexpr size_t kMaxLedTokens = 24;
+#if CADM_PROTOCOL_ENABLE
+    // Ring space kept free for CADM replies so debug samples never crowd them out.
+    constexpr size_t kDebugStreamReplyReserve = 512;
+#else
+    constexpr size_t kDebugStreamReplyReserve = 0;
+#endif
 
     bool g_debug_stream_enabled = false;
     uint32_t g_debug_stream_last_host_ms = 0;
@@ -100,7 +112,8 @@ namespace {
     size_t g_led_snapshot_off = 0;
 
     // Enqueues a complete message only if it fits; never blocks the control loop.
-    void debug_stream_enqueue(const char* data, size_t length)
+    // `reserve` bytes at the end of the ring stay free for higher-priority replies.
+    void debug_stream_enqueue_with_reserve(const char* data, size_t length, size_t reserve)
     {
         if (!Serial) {
             // Host has not asserted DTR (port closed): drop output instead of
@@ -109,7 +122,7 @@ namespace {
             g_debug_stream_tx_len = 0;
             return;
         }
-        if (length == 0 || length > kDebugStreamTxCapacity - g_debug_stream_tx_len) {
+        if (length == 0 || reserve > kDebugStreamTxCapacity || length > kDebugStreamTxCapacity - reserve - g_debug_stream_tx_len) {
             return;
         }
         const size_t tail = (g_debug_stream_tx_head + g_debug_stream_tx_len) % kDebugStreamTxCapacity;
@@ -119,6 +132,11 @@ namespace {
             memcpy(g_debug_stream_tx, data + first, length - first);
         }
         g_debug_stream_tx_len += length;
+    }
+
+    void debug_stream_enqueue(const char* data, size_t length)
+    {
+        debug_stream_enqueue_with_reserve(data, length, kDebugStreamReplyReserve);
     }
 
     void debug_stream_enqueue_text(const char* text)
@@ -456,7 +474,7 @@ namespace {
         }
         while (g_led_snapshot_off < g_led_snapshot_len) {
             const size_t remaining = g_led_snapshot_len - g_led_snapshot_off;
-            const size_t free_space = kDebugStreamTxCapacity - g_debug_stream_tx_len;
+            const size_t free_space = kDebugStreamTxCapacity - kDebugStreamReplyReserve - g_debug_stream_tx_len;
             if (remaining <= free_space) {
                 debug_stream_enqueue(g_led_snapshot + g_led_snapshot_off, remaining);
                 g_led_snapshot_off = g_led_snapshot_len;
@@ -798,12 +816,132 @@ namespace {
         led_emit_line("LED ERR unknown_cmd");
     }
 
+#if CADM_PROTOCOL_ENABLE
+    Cadm::LittleFsStorage g_cadm_storage;
+    Cadm::Handler g_cadm_handler(g_cadm_storage);
+    bool g_cadm_fs_ready = false;
+    uint8_t g_cadm_last_sensor_status = 0xFF;
+    bool g_cadm_overflow_seen = false;
+
+    const char* cadm_state_name(StateMachine::State state)
+    {
+        switch (state) {
+            case StateMachine::State::BOOT:
+                return "BOOT";
+            case StateMachine::State::CHECK_SENSORS:
+                return "CHECK_SENSORS";
+            case StateMachine::State::SENSOR_ERROR:
+                return "SENSOR_ERROR";
+            case StateMachine::State::SENSOR_RECONNECT:
+                return "SENSOR_RECONNECT";
+            case StateMachine::State::CALIBRATION_FROM_FILE:
+                return "CALIBRATION_FROM_FILE";
+            case StateMachine::State::CALIBRATE_COLLECT:
+                return "CALIBRATE_COLLECT";
+            case StateMachine::State::CALIBRATE_COMPUTE:
+                return "CALIBRATE_COMPUTE";
+            case StateMachine::State::RUNNING:
+                return "RUNNING";
+            case StateMachine::State::RUNNING_WITHOUT_CALIBRATION:
+                return "RUNNING_WITHOUT_CALIBRATION";
+            case StateMachine::State::SLEEP:
+                return "SLEEP";
+        }
+        return "UNKNOWN_STATE";
+    }
+
+    const char* cadm_cal_load_name(Calibration::LoadState state)
+    {
+        switch (state) {
+            case Calibration::LoadState::NO_FILE_USING_DEFAULTS:
+                return "missing";
+            case Calibration::LoadState::FROM_FILE:
+                return "file";
+            case Calibration::LoadState::CALIBRATION_FAILED:
+                return "failed";
+            case Calibration::LoadState::CALIBRATION_SUCCESSFUL_SAVED:
+                return "saved";
+            case Calibration::LoadState::CALIBRATION_SUCCESSFUL_SAVED_FAILED:
+                return "save_failed";
+        }
+        return "missing";
+    }
+
+    Cadm::DeviceStatus cadm_device_status()
+    {
+        Cadm::DeviceStatus status;
+        const StateMachine::State state = stateMachine.get_state();
+        status.state_name = cadm_state_name(state);
+        status.cal_load = cadm_cal_load_name(stateMachine.get_calibration_load_state());
+        if (state == StateMachine::State::SENSOR_ERROR || state == StateMachine::State::SENSOR_RECONNECT) {
+            status.sensor = "error";
+        }
+        else if (g_cadm_last_sensor_status == 0xFF) {
+            status.sensor = "unknown";
+        }
+        else {
+            status.sensor = (g_cadm_last_sensor_status == HALL_STATUS_OK) ? "ok" : "error";
+        }
+        status.debug_stream = g_debug_stream_enabled;
+        status.led_watch = g_led_watch_enabled && g_debug_stream_enabled;
+        status.fs_ready = g_cadm_fs_ready;
+#ifdef BOARD_RP2350
+        status.board = "rp2350";
+#else
+        status.board = "rp2040";
+#endif
+        return status;
+    }
+
+    void cadm_note_sensor_status(uint8_t status)
+    {
+        g_cadm_last_sensor_status = status;
+    }
+
+    // Replies use the reserved ring space so they are emitted even while a debug
+    // sample burst is streaming.
+    void cadm_emit_reply(const char* reply)
+    {
+        char line[Cadm::kMaxLineLen + 2];
+        const int written = snprintf(line, sizeof(line), "%s\n", reply);
+        if (written <= 0 || static_cast<size_t>(written) >= sizeof(line)) {
+            return;
+        }
+        debug_stream_enqueue_with_reserve(line, static_cast<size_t>(written), 0);
+    }
+
+    void cadm_handle_command(const char* line, uint32_t now)
+    {
+        char reply[Cadm::kMaxLineLen + 1];
+        const Cadm::DeviceStatus status = cadm_device_status();
+        if (g_cadm_handler.handle_line(line, now, status, reply, sizeof(reply))) {
+            cadm_emit_reply(reply);
+        }
+    }
+
+    // Overlong lines are dropped by the input buffer; report a rate-limited
+    // bad_line when the overflowed line started with the CADM prefix.
+    void cadm_handle_overflow(uint32_t now)
+    {
+        char reply[Cadm::kMaxLineLen + 1];
+        if (g_cadm_handler.handle_overlong(now, reply, sizeof(reply))) {
+            cadm_emit_reply(reply);
+        }
+    }
+#endif
+
     void debug_stream_handle_command(const char* line, uint32_t now)
     {
         if (strncmp(line, "LED", 3) == 0 && (line[3] == ' ' || line[3] == '\0')) {
             led_handle_command(line);
             return;
         }
+#if CADM_PROTOCOL_ENABLE
+        if (strncmp(line, "CADM ", 5) == 0) {
+            cadm_handle_command(line, now);
+            return;
+        }
+#endif
         if (strcmp(line, "DBG ON") == 0 || strcmp(line, "DBG 1") == 0) {
             const bool was_enabled = g_debug_stream_enabled;
             g_debug_stream_enabled = true;
@@ -844,6 +982,12 @@ namespace {
                     g_debug_stream_command[g_debug_stream_command_len] = '\0';
                     debug_stream_handle_command(g_debug_stream_command, now);
                 }
+#if CADM_PROTOCOL_ENABLE
+                else if (g_debug_stream_command_overflow && g_cadm_overflow_seen) {
+                    cadm_handle_overflow(now);
+                }
+                g_cadm_overflow_seen = false;
+#endif
                 g_debug_stream_command_len = 0;
                 g_debug_stream_command_overflow = false;
             }
@@ -852,6 +996,9 @@ namespace {
             }
             else {
                 g_debug_stream_command_overflow = true;
+#if CADM_PROTOCOL_ENABLE
+                g_cadm_overflow_seen = (g_debug_stream_command_len >= 5 && strncmp(g_debug_stream_command, "CADM ", 5) == 0);
+#endif
             }
         }
     }
@@ -979,6 +1126,13 @@ void setup()
     if (fs_ok) {
         ledController.load_config_from_fs(false);
     }
+#if CADM_PROTOCOL_ENABLE
+    g_cadm_fs_ready = fs_ok;
+    if (fs_ok) {
+        // Remove unfinished staging files and finish any interrupted calibration swap.
+        g_cadm_handler.boot_cleanup();
+    }
+#endif
 
     // Initialize the state machine
     stateMachine.enter_BOOT();
@@ -997,6 +1151,9 @@ void loop()
 
 #if DEBUG_STREAM_ENABLE
     debug_stream_poll_input(now);
+#if CADM_PROTOCOL_ENABLE
+    g_cadm_handler.poll(now);
+#endif
     debug_stream_active(now);
     debug_stream_drain();
 #endif
@@ -1009,6 +1166,9 @@ void loop()
 
             // Read raw sensor data from the hall sensors, do nothing with it just yet
             sensor_status = hallController.read(rawSensorData);
+#if CADM_PROTOCOL_ENABLE
+            cadm_note_sensor_status(sensor_status);
+#endif
 
             stateMachine.handle_BOOT(now);
             break;
@@ -1017,6 +1177,9 @@ void loop()
         case StateMachine::State::CHECK_SENSORS: {
             // Check if the hall sensors are delivering valid data
             sensor_status = hallController.read(rawSensorData);
+#if CADM_PROTOCOL_ENABLE
+            cadm_note_sensor_status(sensor_status);
+#endif
 #if DEBUG_MAIN_SERIAL
             Helpers::print_raw_sensor_data(rawSensorData);
 #endif
@@ -1057,6 +1220,9 @@ void loop()
             // Read raw sensor data from the hall sensors and add it to the calibration samples
             if (now - stateMachine.get_last_calibration_sample_time_ms() >= CALIBRATION_SAMPLE_DELAY_MS) {
                 sensor_status = hallController.read(rawSensorData);
+#if CADM_PROTOCOL_ENABLE
+                cadm_note_sensor_status(sensor_status);
+#endif
                 if (sensor_status == HALL_STATUS_OK) {
                     Calibration::add_sample(rawSensorData);
                     stateMachine.set_last_calibration_sample_time_ms(now);
@@ -1117,6 +1283,9 @@ void loop()
             PERFORMANCE_BEGIN(0, PerformanceProfiler::Section::CORE0_SENSOR_READ);
             sensor_status = hallController.read(rawSensorData);
             PERFORMANCE_END(0, PerformanceProfiler::Section::CORE0_SENSOR_READ);
+#if CADM_PROTOCOL_ENABLE
+            cadm_note_sensor_status(sensor_status);
+#endif
 #if DEBUG_MAIN_SERIAL
             Helpers::print_raw_sensor_data(rawSensorData);
 #endif
@@ -1203,6 +1372,18 @@ void loop()
         ledController.trigger_action(LEDController::Action::BTN_COMBO);
         stateMachine.enter_CALIBRATE_COLLECT();
     }
+#if CADM_PROTOCOL_ENABLE
+    // Deferred from an accepted `CAL START`: re-check the current state so a
+    // simultaneous mode change (sleep, sensor error, calibration) wins.
+    if (g_cadm_handler.take_cal_start_request()) {
+        const StateMachine::State cadm_start_state = stateMachine.get_state();
+        if (cadm_start_state == StateMachine::State::RUNNING
+            || cadm_start_state == StateMachine::State::RUNNING_WITHOUT_CALIBRATION) {
+            ledController.trigger_action(LEDController::Action::BTN_COMBO);
+            stateMachine.enter_CALIBRATE_COLLECT();
+        }
+    }
+#endif
 
     static uint16_t buttons = 0; // Initialize buttons to 0 (no buttons pressed)
 
