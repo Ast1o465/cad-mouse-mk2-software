@@ -22,7 +22,7 @@ Fork of [`sb-ocr/cad-mouse-mk2`](https://github.com/sb-ocr/cad-mouse-mk2) combin
 | `bom/` | Upstream | Original Bill of Materials from `sb-ocr/cad-mouse-mk2` |
 | `enclosure/` | Upstream | Original Fusion 360, STEP, and STL files (spring & shell) |
 | `pcbs/` | Upstream | Original PCB sources, BOM, Gerber, and PnP files |
-| `firmware/` | **Modified** | EKF dual-core RP2040/RP2350 firmware (**`TLI493D-A1B6`**) with opt-in `DBG ON/OFF/PING` runtime stream and runtime-configurable LED controller |
+| `firmware/` | **Modified** | EKF dual-core RP2040/RP2350 firmware (**`TLI493D-A1B6`**) with opt-in `DBG ON/OFF/PING` runtime stream, runtime-configurable LED controller and an opt-in `CADM v1` development build (`RP2040_cadm_dev`/`RP2350_cadm_dev`; stable builds unchanged) |
 | `software/` | **New (Rust)** | **CAD Mouse Studio** workspace (`cad-mouse-core` + `cad-mouse-studio`): HID monitor, serial diagnostics, CSV replay, LED Lighting Studio, Device & Calibration (`CADM v1` host workflows), 3D pose view & session analysis, host-only input profiles, optional confirmed UF2 firmware update helper |
 | `NOTICE.md` | **New** | Attribution, upstream credits, and list of modified files |
 | `LICENSE` | Upstream | **CC BY-NC-SA 4.0** license (preserved intact) |
@@ -61,7 +61,7 @@ Written as a two-crate Rust workspace:
 - **Verified Backup:** reads `/calibration.bin` in chunks, verifies size and CRC-32 against `CAL STATUS`, and saves the image plus a strict `.crc32` sidecar (`CRC32 <8 uppercase hex>`) without overwriting existing files.
 - **Safe Restore:** validates file size and sidecar CRC-32 locally, compares against a fresh `CAL STATUS` (size delta, CRC-32 equality and byte diff when current bytes are cached), requires an explicit checkbox confirmation, re-checks device identity, then sends `CAL STAGE BEGIN/WRITE/COMMIT`; cancel or failure sends `CAL STAGE ABORT` and clear warnings cover uncertain stage state after a disconnect.
 - **Fresh Calibration:** sends `CAL START` only after a separate confirmation dialog and reports accepted, busy or unknown outcomes distinctly.
-- **Firmware Status:** the full `CADM v1` firmware handler is **not implemented yet**, so real hardware running the current firmware will not answer these queries; the host side, simulated device and UI are fully testable with `--simulate` / `--simulate-serial`.
+- **Firmware Status:** the `CADM v1` handler is implemented only as an opt-in development firmware build (`pio run -e RP2040_cadm_dev` / `-e RP2350_cadm_dev`, behind `CADM_PROTOCOL_ENABLE=1`); the stable `RP2040`/`RP2350` builds still compile it out, nothing has been flashed, and no hardware has run the protocol yet. Real hardware running the stable firmware will not answer these queries; the host side, simulated device and UI are fully testable with `--simulate` / `--simulate-serial`.
 
 ### 5. 3D Pose View & Session Analysis
 - **Live 3D Pose Indicator:** lightweight 3D body with X/Y/Z and RX/RY/RZ axes driven by live HID report `0x01` (normalized to `±350`, rotation shown at ±45°), with an orbit camera (drag to rotate, double-click to reset) and a live position trail.
@@ -128,12 +128,12 @@ The LED command set uses strict single-space tokenization, exact field counts, `
 - Existing HID reports, button behavior, calibration logic, and saved calibration data remain unchanged. LED settings only change when sent with `LED SET/PIX/ALL/ACT/...` and are only persisted to flash with an explicit `LED SAVE`.
 - Nothing is flashed automatically by CAD Mouse Studio.
 
-### Versioned Device Protocol (`CADM v1`, host + GUI implemented, firmware handler pending)
+### Versioned Device Protocol (`CADM v1`, host + GUI implemented; opt-in dev firmware handler implemented, hardware testing pending)
 The protocol layer for calibration/status operations is `CADM v1` — checksummed ASCII frames (`CADM v1 <seq> <body> *<CRC16>`) with read-only queries (`PING`, `INFO`, `STATUS`, `CAL STATUS`, `CAL READ`) and confirmation-gated mutating commands (`CAL START`, staged `CAL STAGE BEGIN/WRITE/COMMIT/ABORT` restore). The full specification, wire examples, host integration and `.crc32` sidecar format are in [`software/PROTOCOL.md`](software/PROTOCOL.md).
 
 The host side is implemented in `cad-mouse-core::proto`, `proto_client` and `proto_calibration` (frame/command model, single-in-flight request/reply client with 500 ms timeout and explicit mutation gate, CRC-32, chunked backup verification and restore planning) plus the serial worker's `CadmRouter` (routes `CADM ` lines, unified debug/LED/CADM TX queue, typed events) and the **Device & Calibration** tab (auto read-only status on connect, `INFO caps` gating, verified backup with sidecar, restore validation/preview/diff, explicit checkbox confirmation, post-confirm identity re-check, staged restore with cancel/`ABORT`, disconnect warnings and confirmed `CAL START`). A simulated `CADM v1` device is available with `--simulate` / `--simulate-serial`.
 
-**Firmware support is not implemented yet** — no `CADM` handler has been built or flashed, the stable firmware is untouched, and connecting/starting the app never sends mutating commands automatically. Firmware work is gated on explicit consent for a separate development build.
+**Firmware support:** the device-side handler lives in `firmware/lib/cadm_protocol/` behind `CADM_PROTOCOL_ENABLE` (default `0`). It is built only by the development environments `RP2040_cadm_dev` / `RP2350_cadm_dev` and covered by host-side mock tests (`firmware/test/host/test_cadm_protocol.cpp`, 136 checks); the stable `RP2040`/`RP2350` builds compile it out and `firmware/Stable_Firmware_RP2040/` is untouched. **No CADM-enabled firmware has been flashed and no hardware has run the protocol yet**; flashing and on-hardware verification happen only with explicit consent, and connecting/starting the app never sends mutating commands automatically.
 
 ---
 
@@ -148,9 +148,12 @@ Automated GitHub Actions releases include:
 
 ### Build Firmware (PlatformIO)
 ```bash
-pio run -e RP2040    # or: pio run -e RP2350
+pio run -e RP2040    # or: pio run -e RP2350 (stable; CADM handler compiled out)
+pio run -e RP2040_cadm_dev    # or: pio run -e RP2350_cadm_dev (opt-in CADM v1 dev build)
 ```
-Flash the resulting `.uf2` manually only when ready to use the development build.
+Flash the resulting `.uf2` manually only when ready to use the development build;
+nothing is flashed automatically. The CADM host-side handler test is documented in
+[`firmware/README.md`](firmware/README.md#platformio-environments).
 
 ### Build & Run CAD Mouse Studio
 **Requirements (Windows):**

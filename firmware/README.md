@@ -19,12 +19,63 @@ Hence my config.h contains setting for 7 instead of original 8 LEDs.
 
 ## PlatformIO Environments
 
-The project now provides two PlatformIO environments:
+The project provides two stable PlatformIO environments:
 
 - `RP2040`
 - `RP2350`
 
-`RP2350` is currently the default environment in `platformio.ini`.
+`RP2350` is currently the default environment in `platformio.ini`. Both stable
+environments compile the `CADM v1` handler out and are the ones used by the
+release workflow.
+
+Two additional development-only environments enable the opt-in `CADM v1` serial
+handler (`-DCADM_PROTOCOL_ENABLE=1`) on top of the same configuration:
+
+- `RP2040_cadm_dev`
+- `RP2350_cadm_dev`
+
+They are never built by the release workflow and nothing is ever flashed
+automatically. Build them explicitly with `pio run -e RP2040_cadm_dev` or
+`pio run -e RP2350_cadm_dev`, and flash the resulting `.uf2` only with explicit
+consent.
+
+### CADM v1 development build (opt-in, host-tested, not yet hardware-tested)
+
+`CADM_PROTOCOL_ENABLE` defaults to `0`. When enabled (only by the `*_cadm_dev`
+environments), the firmware answers checksummed `CADM v1 ...` frames on the
+existing USB serial command listener alongside `DBG ...` and `LED ...`; see
+[`software/PROTOCOL.md`](../software/PROTOCOL.md) for the full wire protocol.
+
+- `firmware/lib/cadm_protocol/cadm_protocol.{h,cpp}` — Arduino-free handler
+  (CRC-16/CCITT-FALSE, CRC-32/IEEE, frame parsing, all v1 commands, error codes,
+  staging state machine, 30 s stage idle timeout). The `.cpp` compiles to nothing
+  when `CADM_PROTOCOL_ENABLE` is `0`.
+- `firmware/lib/cadm_protocol/cadm_protocol_fs.h` — LittleFS `Storage` adapter
+  used by `main.cpp`.
+- `firmware/src/main.cpp` — `CADM ` dispatch, a 512-byte TX-ring reserve for
+  replies while CADM is enabled, boot cleanup, loop polling, sensor status notes
+  and deferred `CAL START` handled via the same path as the dual long button
+  press. All existing `DEBUG_*` switches in `firmware/include/config.h` remain
+  `0`, and A1B6 calibration/HID behavior is unchanged.
+- Staging uses `/calibration.stage` and swaps `/calibration.bin` via
+  `/calibration.bak` only after size and CRC-32 verification; failed, incomplete,
+  tampered or timed-out stages leave `/calibration.bin` untouched. Boot cleanup
+  removes stale staging files and restores the backup if an interrupted swap left
+  the main file missing.
+- The development handler reports `fw=0.7.0-cadm-dev` in `INFO` and advertises
+  `caps=debug_stream,led,cal_status,cal_read,cal_start,cal_stage`. It omits the
+  optional `CAL STATUS` last-run statistics and does not refresh the debug
+  keepalive on `PING`.
+
+Host-side tests (no Arduino or hardware needed; 136 checks):
+
+```bash
+g++ -std=c++17 -Wall -Wextra -Werror -DCADM_PROTOCOL_ENABLE=1 -I firmware/lib/cadm_protocol firmware/test/host/test_cadm_protocol.cpp firmware/lib/cadm_protocol/cadm_protocol.cpp -o cadm_host_test
+./cadm_host_test
+```
+
+No CADM-enabled firmware has been flashed to hardware yet, and
+`firmware/Stable_Firmware_RP2040/` is untouched.
 
 ## Performance Status
 

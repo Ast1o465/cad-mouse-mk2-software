@@ -1,16 +1,22 @@
 # CAD Mouse MK2 Device Protocol — `CADM v1` (design)
 
 Status: **host-side model, serial worker router, simulated device and Device &
-Calibration tab implemented; firmware handler not yet implemented.**
+Calibration tab implemented; opt-in firmware handler implemented for a separate
+development build and host-tested, not yet run on hardware.**
 The Rust model lives in `cad-mouse-core::{proto, proto_client, proto_calibration}`,
 the serial worker routes `CADM` lines through `ProtocolClient`, and the app's
 **Device & Calibration** tab drives the read-only queries, verified calibration
 backup and confirmation-gated restore / fresh-calibration workflows. A simulated
 `CADM v1` device is built into `--simulate` / `--simulate-serial` so the complete
-host flow can be exercised without hardware. No `CADM` firmware handler has been
-built or flashed, and no hardware has run the protocol yet. Firmware support will
-be developed on a separate development build and flashed only with explicit user
-consent; the stable firmware in `firmware/Stable_Firmware_RP2040/` is never touched.
+host flow can be exercised without hardware. The device-side handler lives in
+`firmware/lib/cadm_protocol/` behind `CADM_PROTOCOL_ENABLE` (default `0`; enabled
+only by the `RP2040_cadm_dev` / `RP2350_cadm_dev` PlatformIO environments, while
+the stable `RP2040` / `RP2350` builds compile it out). It has been built for both
+boards and covered by the host-side mock test
+`firmware/test/host/test_cadm_protocol.cpp` (136 checks). It has **not** been
+flashed, no hardware has run the protocol yet, and the stable firmware in
+`firmware/Stable_Firmware_RP2040/` is never touched; flashing happens only with
+explicit user consent.
 
 `CADM v1` is a versioned, checksummed ASCII protocol for calibration and status
 operations over the existing USB serial debug stream (115200 baud). It coexists with
@@ -121,7 +127,9 @@ an explicit confirmed user action in the host; never sent automatically).
 ### `PING` (RO)
 
 Liveness check and also a way for the host to refresh the 3 s debug-stream
-keepalive if it wants. Reply: `OK PING` with no fields.
+keepalive if it wants. Reply: `OK PING` with no fields. (The development firmware
+handler currently answers `OK PING` without refreshing the debug keepalive; the
+refreshing behavior is optional.)
 
 ### `INFO` (RO)
 
@@ -130,12 +138,13 @@ Firmware, board and capability identification. Required reply fields:
 | Field | Meaning |
 | --- | --- |
 | `proto` | Protocol version; must be `1`. |
-| `fw` | Firmware version string without spaces, e.g. `0.4.0-dev`. |
+| `fw` | Firmware version string without spaces, e.g. `0.4.0-dev` (the simulated device) or `0.7.0-cadm-dev` (the development firmware handler). |
 | `board` | `rp2040` or `rp2350`. |
 | `caps` | Comma-separated capability tokens; unknown tokens are ignored by the host. |
 
-Capability tokens planned for v1: `debug_stream`, `led`, `cal_status`, `cal_read`,
-`cal_start`, `cal_stage`. The request/reply client state machine lives in
+Capability tokens for v1: `debug_stream`, `led`, `cal_status`, `cal_read`,
+`cal_start`, `cal_stage` (all six are advertised by the development firmware
+handler and by the simulated device). The request/reply client state machine lives in
 `cad-mouse-core::proto_client` (sequence allocation/wrap, one in-flight request,
 500 ms timeout, explicit confirmation gate for mutating commands, reply matching
 and typed `INFO`/`STATUS`/`CAL STATUS`/`CAL READ` parsers, covered by 8
@@ -533,30 +542,81 @@ firmware handler and explicit consent.
 - `CADM` replies go through the same non-blocking TX ring as debug output. They
   are available whenever `DEBUG_STREAM_ENABLE 1` is compiled in, regardless of
   whether debug streaming (`DBG ON`) is active; a host does not need to enable
-  debug streaming to query `INFO`, `STATUS` or `CAL ...`.
+  debug streaming to query `INFO`, `STATUS` or `CAL ...`. While `CADM_PROTOCOL_ENABLE`
+  is enabled the firmware keeps a 512-byte reserve (`kDebugStreamReplyReserve`)
+  free in the ring: debug samples, log text and LED snapshots stop short of it,
+  and `CADM` replies are enqueued into that reserve, so a valid request's reply
+  fits even during a sample burst without blocking the control loop.
 - Debug samples are still emitted at up to 20 Hz during a command exchange; the
   host line parser ignores non-`CADM` lines and matches replies by sequence number.
 - The 3 s `DBG ON`/`DBG PING` keepalive expiry only stops streaming and
-  `LED WATCH`; it does not by itself abort a restore stage. Firmware must
-  however clear/remove any unfinished `/calibration.stage` on boot, and a stage
-  that receives no `CAL STAGE WRITE`/`COMMIT`/`ABORT` for a bounded time should
-  be discarded by the firmware (planned idle timeout: 30 s) without touching
-  `/calibration.bin`.
+  `LED WATCH`; it does not by itself abort a restore stage. The firmware removes
+  any unfinished `/calibration.stage` on boot (and finishes an interrupted swap
+  from `/calibration.bak`), and discards a stage that receives no
+  `CAL STAGE WRITE`/`COMMIT`/`ABORT` for 30 s (`kStageIdleTimeoutMs`, enforced by
+  `Handler::poll(now)` in the main loop) without touching `/calibration.bin`.
 
 ## Reserved for phase 5 (not part of v1)
 
 A small validated configuration block would use the same framing with new
-The PC-side **Profiles (PC)** tab is independent of this protocol: it stores
-host-only axis remapping and per-application rules in a local JSON file and
-sends nothing to the mouse, so it works with the unchanged firmware.
-
 `CFG ...` commands (for example `CFG STATUS`, `CFG READ`, `CFG STAGE ...`) and
 would be advertised via a new `INFO caps` token. `v1` hosts must reject or ignore
 unknown commands/capabilities; no configuration commands are implemented or
 accepted in v1. `AXIS_LIMIT` remains fixed in the HID report descriptor and is
 not runtime-editable.
 
-## Implementation plan (firmware, separate development build)
+The PC-side **Profiles (PC)** tab is independent of this protocol: it stores
+host-only axis remapping and per-application rules in a local JSON file and
+sends nothing to the mouse, so it works with the unchanged firmware.
+
+## Firmware handler (development build; hardware testing pending consent)
+
+The handler was implemented for a separate development build (PlatformIO envs
+`RP2040_cadm_dev` / `RP2350_cadm_dev`, which extend the stable envs with
+`-DCADM_PROTOCOL_ENABLE=1`; default is `0`). The stable `RP2040` / `RP2350`
+builds are unchanged and compile the handler out. No hardware has run it yet.
+
+1. **Frames and dispatch** *(done)* — `firmware/lib/cadm_protocol/cadm_protocol.{h,cpp}`
+   is Arduino-free C++ validated by host tests; `firmware/src/main.cpp` dispatches
+   `CADM ` lines inside `debug_stream_handle_command` after `LED` and before
+   `DBG`, leaving existing commands unchanged. Overlong lines that started with
+   `CADM ` get a throttled sequence-0 `bad_line` on newline. Sequence-0 frame
+   errors are rate-limited to one per 200 ms (`kErrorReplyThrottleMs`). Replies
+   use the 512-byte TX-ring reply reserve described above.
+2. **Read-only commands** *(done)* — `PING`, `INFO`, `STATUS`, `CAL STATUS`,
+   `CAL READ` from live firmware state. `INFO` reports `fw=0.7.0-cadm-dev`,
+   `board=rp2040|rp2350` (from `BOARD_RP2350`), and all six capability tokens.
+   `STATUS` maps the state machine, calibration load state, last hall-sensor read
+   (`unknown` before the first read; `error` in `SENSOR_ERROR`/`SENSOR_RECONNECT`),
+   debug-stream and LED-watch flags. `CAL STATUS` reports the file size and
+   CRC-32 of `/calibration.bin` (or `present=0 bytes=0 crc32=00000000`); it does
+   not emit the optional last-run statistics. `PING` does not refresh the debug
+   keepalive (optional in the spec).
+3. **Staging manager** *(done)* — `/calibration.stage` with strictly sequential
+   `CAL STAGE WRITE` offsets, running CRC-32, 30 s idle timeout via
+   `Handler::poll(now)`, boot cleanup, and re-read size/CRC-32 verification before
+   replacement. `COMMIT` swaps `/calibration.bin` via `/calibration.bak` and
+   rolls back on failure; boot cleanup restores the backup when the main file is
+   missing and removes stale stage/backup files. A failed, incomplete, tampered or
+   expired stage leaves the existing calibration bytes intact.
+4. **Fresh calibration trigger** *(done)* — `CAL START` is accepted only in
+   `RUNNING` / `RUNNING_WITHOUT_CALIBRATION` with no active stage or pending
+   request and sets a deferred flag. The main loop consumes it after combo-button
+   handling (re-checking the state first) and performs the same `BTN_COMBO` LED
+   action plus `enter_CALIBRATE_COLLECT()` transition as the dual long button
+   press.
+5. **Verification without hardware** *(done)* — both dev environments and both
+   stable environments build with PlatformIO; the stable ELFs do not contain the
+   handler. `firmware/test/host/test_cadm_protocol.cpp` uses an in-memory storage
+   fake and passes 136 checks with `-Wall -Wextra -Werror`, covering CRC vectors,
+   every wire example in this document, all commands, error/throttling paths,
+   staging/rollback/cleanup/timeout/abort, and `CAL START` state rules.
+6. **Hardware check** *(pending explicit consent)* — no flashing or hardware
+   session has happened. A mouse running a dev build still needs to be checked
+   under explicit consent: read-only queries, backup CRC vs host, confirmed
+   restore, aborted/tampered restore leaving calibration intact.
+
+## Original implementation plan (for reference)
 
 1. Add `CADM` line dispatch in `debug_stream_handle_command`: parse and validate
    the frame (CRC-16/CCITT-FALSE), dispatch read-only queries first (`PING`,
@@ -580,8 +640,8 @@ Acceptance for Milestone 4 (from `PLAN.md`): two-way protocol tests with a mock
 transport; on hardware, every mutating command is confirmed by the user, a backup
 is read back and verified, and a failed restore leaves the existing calibration
 intact. The mock-transport part is covered by the host-model unit tests
-(`proto_client` and `proto_calibration`), and the full host workflow is covered by
-the simulated-device tests in `serial_worker` and `calibration_view` plus the
-interactive `--simulate-serial` GUI session on 2026-12-25. Firmware handler
-implementation and hardware testing remain pending and happen only with explicit
-user consent.
+(`proto_client` and `proto_calibration`), the full host workflow by the
+simulated-device tests in `serial_worker` and `calibration_view` plus the
+interactive `--simulate-serial` GUI session on 2026-12-25, and the device side by
+the host-side firmware handler test. On-hardware verification remains pending and
+happens only with explicit user consent.

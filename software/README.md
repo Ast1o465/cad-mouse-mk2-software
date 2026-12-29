@@ -16,8 +16,11 @@ application for the CAD Mouse MK2.
 > **Profiles (PC)** tab, and the optional confirmation-gated **Firmware Update**
 > tab (UF2 validation, bootloader drive scan, previous-firmware backup, chunked
 > copy with progress/log) is implemented. The `CADM v1` firmware handler is
-> **not** implemented yet; it is planned for a separate development build.
-> Later milestones are planned in [`PLAN.md`](./PLAN.md).
+> implemented as an opt-in development build (`firmware/lib/cadm_protocol/`,
+> `CADM_PROTOCOL_ENABLE=1`, `RP2040_cadm_dev` / `RP2350_cadm_dev` environments),
+> host-tested only; it is not part of the stable firmware and has not been
+> flashed or run on hardware yet. Later milestones are planned in
+> [`PLAN.md`](./PLAN.md).
 
 ## Workspace layout
 
@@ -134,8 +137,9 @@ The **Device & Calibration** tab (`CADM v1` host workflows):
   calibration data read) and shows firmware, board, capabilities, state,
   calibration load, sensor health, stream flags, calibration presence/size/CRC-32
   and optional last-run calibration statistics. *Refresh device status* repeats the
-  same read-only sequence. If the firmware has no `CADM` handler yet, the `INFO`
-  query times out with an explanation and nothing is changed.
+  same read-only sequence. If the firmware has no `CADM` handler (stable builds
+  compile it out), the `INFO` query times out with an explanation and nothing is
+  changed.
 - **Capability gating:** workflows are enabled only when `INFO caps` advertises
   the needed tokens: backup needs `cal_status` + `cal_read`; restore preview needs
   `cal_status`; confirmed restore also needs `cal_stage`; fresh calibration needs
@@ -481,7 +485,7 @@ this on the mouse, build with PlatformIO (`pio run -e RP2040` or `-e RP2350`) an
 flash the resulting `.uf2` only with explicit consent;
 `firmware/Stable_Firmware_RP2040/` is untouched.
 
-## Device protocol `CADM v1` (host + GUI implemented, firmware handler pending)
+## Device protocol `CADM v1` (host + GUI implemented; opt-in dev firmware handler implemented, hardware testing pending)
 
 The versioned protocol for calibration and status operations is specified in
 [`PROTOCOL.md`](./PROTOCOL.md). In short:
@@ -517,18 +521,27 @@ The versioned protocol for calibration and status operations is specified in
   cancel/`ABORT` and disconnect warnings, and confirmed `CAL START`. See
   [`PROTOCOL.md`](./PROTOCOL.md#host-integration-implemented) for the exact flow
   and sidecar format.
-- **No `CADM` firmware handler exists yet** (firmware work starts on a separate
-  development build and is flashed only with explicit consent). Until such a
-  firmware is flashed, a real board running the current firmware will not answer
-  `CADM` queries; the tab reports the read timeout and changes nothing. Existing
-  `DBG ...` / `LED ...` behavior is unchanged.
+- **Opt-in development firmware handler:** `firmware/lib/cadm_protocol/` implements
+  the device side behind `CADM_PROTOCOL_ENABLE` (default `0`), enabled only by the
+  PlatformIO environments `RP2040_cadm_dev` / `RP2350_cadm_dev`; the stable
+  `RP2040`/`RP2350` builds compile it out. It reports `fw=0.7.0-cadm-dev`,
+  advertises all six v1 capabilities, keeps a 512-byte TX-ring reserve for
+  replies, stages restores via `/calibration.stage` + `/calibration.bak` swap,
+  cleans up at boot and after a 30 s idle timeout, and runs `CAL START` through
+  the same deferred path as the dual long button press. Host-side mock tests
+  (`firmware/test/host/test_cadm_protocol.cpp`, 136 checks) cover every command
+  and failure path. **Nothing has been flashed and no hardware has run the
+  protocol yet**; flashing happens only with explicit consent and is never
+  automatic. Until such a firmware is flashed, a real board running the stable
+  firmware will not answer `CADM` queries; the tab reports the read timeout and
+  changes nothing. Existing `DBG ...` / `LED ...` behavior is unchanged.
 - Workspace tests: 185 (110 core + 75 studio), all runnable without hardware;
   studio coverage includes an end-to-end simulated-serial calibration state-machine
   test. Interactive GUI acceptance on `--simulate-serial` was performed on
   2026-12-25 (status, verified backup and overwrite refusal, tampered-file
   refusal, preview/diff, confirmed restore with read-back, cancel during `WRITE`
   with `ABORT`, `CAL START` accepted/busy); hardware acceptance is still pending
-  user consent and the firmware handler.
+  explicit user consent and a flashed CADM development build.
 
 Other useful commands:
 
@@ -558,6 +571,7 @@ cargo clippy --workspace --all-targets
   explicit confirmation dialog as `CadmRequest::Confirmed` (`begin_confirmed`),
   never on connect/startup. Restore re-checks the device calibration identity
   after confirmation, aborts staging on failure/cancel, and is designed to leave
-  an existing `/calibration.bin` byte-for-byte intact on any failure. No `CADM`
-  firmware handler is built yet, and the simulated device is only active with
-  `--simulate` / `--simulate-serial`.
+  an existing `/calibration.bin` byte-for-byte intact on any failure. The
+  `CADM` firmware handler is only in the opt-in `RP2040_cadm_dev` / `RP2350_cadm_dev`
+  development builds (not flashed, not hardware-tested yet); the simulated
+  device is only active with `--simulate` / `--simulate-serial`.

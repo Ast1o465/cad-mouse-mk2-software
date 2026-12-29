@@ -288,7 +288,7 @@ report was verified end-to-end on a 160-sample, 20 Hz synthetic recording pair
 - Acceptance screenshots/evidence kept in the session temp area (`phase0_*.png`,
   `phase0_gui_report.md`); no firmware or calibration data touched.
 
-### Milestone 4 — Versioned device protocol (design & host model implemented, firmware pending)
+### Milestone 4 — Versioned device protocol (host + GUI + opt-in dev firmware handler implemented; hardware testing pending)
 
 Only start after Milestones 1–3 are useful and a fresh backup of the stable firmware
 exists. Design the protocol first, then implement it on a separate development build;
@@ -329,6 +329,10 @@ was built or flashed, and the stable firmware is untouched. Interactive GUI
 acceptance on the simulator was completed on 2026-12-25 (see below); a hardware
 acceptance session still requires explicit user consent. Firmware work also
 needs explicit consent for a separate development build.
+
+*(Update 2026-12-29: the opt-in `CADM v1` firmware handler now exists in a
+separate development build — see Phase 1 status notes. It has not been flashed
+and no hardware session has run yet.)*
 
 **Interactive GUI acceptance (2026-12-25, `--simulate-serial`, `v0.4.0` build):**
 - App launched with `cargo run -p cad-mouse-studio -- --simulate-serial`;
@@ -491,6 +495,48 @@ flag (e.g. `CADM_PROTOCOL_ENABLE`, off for stable builds) and leave
 `firmware/Stable_Firmware_RP2040/` untouched. All existing `DEBUG_*` flags stay
 `0`; replies go through the non-blocking TX ring with reply priority.
 
+**Status notes (2026-12-29, steps 1–5 done; step 6 hardware check pending explicit
+consent):** implemented as an opt-in development build, with no flash and no
+hardware access.
+- Pure C++ handler in `firmware/lib/cadm_protocol/cadm_protocol.{h,cpp}` (no
+  Arduino dependencies; the `.cpp` compiles to nothing unless
+  `CADM_PROTOCOL_ENABLE=1`, default `0`) plus a LittleFS `Storage` adapter in
+  `cadm_protocol_fs.h`. It implements CRC-16/CCITT-FALSE, CRC-32/IEEE, strict
+  frame parsing, every v1 command, the listed error codes and the 200 ms
+  sequence-0 error throttle. `INFO` reports `fw=0.7.0-cadm-dev`, the board from
+  `BOARD_RP2350`, and `caps=debug_stream,led,cal_status,cal_read,cal_start,cal_stage`.
+  Optional `CAL STATUS` last-run statistics and `PING` keepalive refresh are not
+  emitted (both optional in the spec).
+- `firmware/src/main.cpp`: `CADM ` dispatch inside `debug_stream_handle_command`
+  (after `LED`, before `DBG`), 512-byte `kDebugStreamReplyReserve` held back from
+  debug/LED/snapshot enqueues while CADM is enabled so replies always fit,
+  throttled seq-0 `bad_line` for overlong `CADM ` lines, status fields from real
+  state/sensor reads, boot cleanup after filesystem init, `poll(now)` each loop
+  for the 30 s stage idle timeout, and deferred `CAL START` consumed after combo
+  button handling (re-checks `RUNNING`/`RUNNING_WITHOUT_CALIBRATION`, then uses
+  the same `BTN_COMBO` LED action + `enter_CALIBRATE_COLLECT()` path as the dual
+  long press). Staging uses `/calibration.stage` with `/calibration.bak` swap
+  and boot-time rollback/cleanup; `/calibration.bin` stays byte-for-byte intact
+  on any failed/incomplete/tampered/expired stage.
+- `platformio.ini`: added development envs `RP2040_cadm_dev` and `RP2350_cadm_dev`
+  (`extends` the stable env plus `-DCADM_PROTOCOL_ENABLE=1`). Stable `RP2040` and
+  `RP2350` envs are unchanged and compile the handler out (verified: indicator
+  string `0.7.0-cadm-dev` absent from stable ELFs, present in dev ELFs; flash
+  grew ~10 KB on dev).
+- Local verification (no hardware): all four PlatformIO builds succeeded
+  (`RP2040` 241560 B flash / 30568 B RAM, `RP2040_cadm_dev` 251724 B / 30620 B;
+  `RP2350` 230872 B / 29196 B, `RP2350_cadm_dev` 241308 B / 29236 B). Host test
+  `firmware/test/host/test_cadm_protocol.cpp` (in-memory `Storage` fake) passes
+  `136 checks` with `g++ -std=c++17 -Wall -Wextra -Werror
+  -DCADM_PROTOCOL_ENABLE=1`; it covers CRC vectors, every `PROTOCOL.md` wire
+  example, all commands, error/throttle paths, staging commit success/failure/
+  rollback/boot cleanup/idle timeout/abort, and the `CAL START` state rules.
+- Not done: step 6 on-hardware session (needs explicit consent; no firmware was
+  flashed), interactive GUI acceptance against the dev build, and the optional
+  last-run statistics/keepalive items. `DEBUG_*` flags in
+  `firmware/include/config.h` remain `0`; `firmware/Stable_Firmware_RP2040/` is
+  untouched.
+
 1. **Frames and dispatch** — add a small firmware module that validates
    `CADM v1 <seq> <body> *<CRC16>` (CRC-16/CCITT-FALSE), rejects overlong lines
    with an `ERR` reply where a sequence is recoverable, and dispatches `CADM `
@@ -530,7 +576,9 @@ there was fixed in `ab11a4e`. Workspace is green at 110 tests (72 core + 38
 studio), `cargo clippy --workspace --all-targets -- -D warnings` and `cargo fmt
 --all -- --check`. Hardware acceptance has not been run because it requires
 explicit user consent and the firmware handler; no `CADM` firmware handler
-exists yet.
+exists yet. *(Update 2026-12-29: an opt-in development firmware handler now
+exists in a separate build, see Phase 1; hardware acceptance still needs
+explicit consent and has not run.)*
 
 1. **Serial worker router** *(done)* — route `CADM ` lines to `ProtocolClient`
    while keeping debug-log lines and `LED` handling intact; one writer queue for
@@ -656,8 +704,12 @@ Windows and Linux. Workspace is green at 185 tests (110 core + 75 studio).
 its first run (run `52283215108`, Windows and Ubuntu jobs green). Workspace version
 bumped to `0.6.1` so published binaries include every High and Medium/Low review
 fix since `v0.6.0`; no behavior or firmware changes, no tag-time test additions.
-Annotated tag `v0.6.1` pushed; release workflow result recorded below once
-available.
+Annotated tag `v0.6.1` pushed; release workflow run `52595350763` succeeded and
+published
+<https://github.com/Ast1o465/cad-mouse-mk2-software/releases/tag/v0.6.1> with
+Windows/Linux binaries and RP2040/RP2350 UF2 assets (the stable `RP2040`/`RP2350`
+firmware build, unchanged from `v0.6.0`). CI on the branch and tag also passed
+(runs `52595328959` and `52595350438`).
 
 - Longer soak runs of the serial debug stream, LED live feed and CADM exchanges
   to confirm bounded memory and no timing stalls on the device.
@@ -685,9 +737,12 @@ available.
    (<https://github.com/Ast1o465/cad-mouse-mk2-software/releases/tag/v0.6.1>)
    that ships the review fixes. Neither tab has yet been interactively inspected
    under `--simulate`, and no real bootloader drive was written.
-3. With explicit user consent: implement and build Phase 1 (`CADM v1` firmware
-   handler behind a development flag; never auto-flash), then run the consented
-   hardware session (read-only status, verified backup, confirmed restore,
-   abort/tamper leaves calibration intact). Then proceed with Phase 3 step 2
-   (firmware `CFG` block, release `0.5.0`), Phase 5 CI/soak hardening, and
-   interactive acceptance of the Profiles and Firmware Update tabs.
+3. Phase 1 steps 1–5 (`CADM v1` firmware handler behind `CADM_PROTOCOL_ENABLE`,
+   development-only `RP2040_cadm_dev` / `RP2350_cadm_dev` PlatformIO environments,
+   stable builds unchanged, host-side mock tests) are implemented and verified
+   locally without hardware as of 2026-12-29 (see Phase 1 status notes). Nothing
+   has been flashed. The remaining Phase 1 step 6 hardware session (read-only
+   status, verified backup, confirmed restore, abort/tamper leaves calibration
+   intact) requires explicit user consent, as do Phase 3 step 2 (firmware `CFG`
+   block, release `0.5.0`), Phase 5 soak hardening, and interactive acceptance of
+   the Profiles and Firmware Update tabs.
