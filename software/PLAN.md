@@ -652,6 +652,13 @@ Connect requests are ignored while opening (`7eceed2`). CI workflow
 `.github/workflows/ci.yml` runs fmt, clippy `-D warnings` and workspace tests on
 Windows and Linux. Workspace is green at 185 tests (110 core + 75 studio).
 
+**Status notes (patch release `v0.6.1`, 2026-12-29):** the new CI workflow passed on
+its first run (run `52283215108`, Windows and Ubuntu jobs green). Workspace version
+bumped to `0.6.1` so published binaries include every High and Medium/Low review
+fix since `v0.6.0`; no behavior or firmware changes, no tag-time test additions.
+Annotated tag `v0.6.1` pushed; release workflow result recorded below once
+available.
+
 - Longer soak runs of the serial debug stream, LED live feed and CADM exchanges
   to confirm bounded memory and no timing stalls on the device.
 - Keep README, `software/PROTOCOL.md`, `software/README.md`, `NOTICE.md` and this
@@ -673,9 +680,11 @@ Windows and Linux. Workspace is green at 185 tests (110 core + 75 studio).
    GUI launch required for the automated checks; the workspace builds clean
    with 185 tests (110 core + 75 studio) after the High and Medium/Low review
    fixes, clippy `-D warnings` and fmt `--check`. Release `v0.6.0` was published
-   (<https://github.com/Ast1o465/cad-mouse-mk2-software/releases/tag/v0.6.0>).
-   Neither tab has yet been interactively inspected under `--simulate`, and no
-   real bootloader drive was written.
+   (<https://github.com/Ast1o465/cad-mouse-mk2-software/releases/tag/v0.6.0>),
+   followed by the host-only patch release `v0.6.1`
+   (<https://github.com/Ast1o465/cad-mouse-mk2-software/releases/tag/v0.6.1>)
+   that ships the review fixes. Neither tab has yet been interactively inspected
+   under `--simulate`, and no real bootloader drive was written.
 3. With explicit user consent: implement and build Phase 1 (`CADM v1` firmware
    handler behind a development flag; never auto-flash), then run the consented
    hardware session (read-only status, verified backup, confirmed restore,
