@@ -388,6 +388,7 @@ mod tests {
                     self.stage = None;
                     ok("CAL STAGE ABORT".to_owned())
                 }
+                other => err("unknown_command", other.name()),
             }
         }
     }

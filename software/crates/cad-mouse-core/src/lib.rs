@@ -12,6 +12,7 @@ pub mod log;
 pub mod profiles;
 pub mod proto;
 pub mod proto_calibration;
+pub mod proto_cfg;
 pub mod proto_client;
 pub mod session;
 pub mod stats;

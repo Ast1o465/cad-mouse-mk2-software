@@ -41,6 +41,11 @@ pub const MAX_LINE_LEN: usize = 256;
 /// `float[6]` offsets); the limit leaves room for future format growth while
 /// keeping a restore bounded in flash and RAM.
 pub const MAX_STAGED_CALIBRATION_BYTES: u32 = 4096;
+/// Upper bound on a staged configuration block (`CFG STAGE BEGIN`).
+///
+/// A version 1 block is 84 bytes; the limit leaves room for format growth
+/// while keeping the staging file and transfer bounded.
+pub const MAX_STAGED_CONFIG_BYTES: u32 = 256;
 
 /// Error codes used in `CADM v1` `ERR` replies.
 ///
@@ -61,6 +66,8 @@ pub mod error_codes {
     pub const BUSY: &str = "busy";
     /// No `/calibration.bin` exists on the device.
     pub const NO_CALIBRATION: &str = "no_calibration";
+    /// No `/config.bin` exists on the device.
+    pub const NO_CONFIG: &str = "no_config";
     /// Offset or length is outside the target file or image.
     pub const OUT_OF_RANGE: &str = "out_of_range";
     /// A calibration stage (restore upload) is already active.
@@ -71,6 +78,8 @@ pub mod error_codes {
     pub const STAGE_INCOMPLETE: &str = "stage_incomplete";
     /// Staged image CRC-32 does not match the value from `CAL STAGE BEGIN`.
     pub const STAGE_CRC_MISMATCH: &str = "stage_crc_mismatch";
+    /// Staged configuration block failed magic/version/CRC-32/range validation.
+    pub const INVALID_CONFIG: &str = "invalid_config";
     /// LittleFS read/write/rename failed.
     pub const STORAGE_ERROR: &str = "storage_error";
     /// Calibration collection or optimization failed (existing file kept).
@@ -223,6 +232,35 @@ pub enum Command {
     CalStageCommit,
     /// Discard the staging file (mutating).
     CalStageAbort,
+    /// Stored configuration presence, CRC and active source: `CFG STATUS`.
+    CfgStatus,
+    /// Read a chunk of the stored configuration file: `CFG READ`.
+    CfgRead {
+        /// Byte offset into `/config.bin`.
+        offset: u32,
+        /// Number of bytes to read, `1..=MAX_CHUNK_BYTES`.
+        length: u16,
+    },
+    /// Erase the stored configuration and restore defaults (mutating).
+    CfgReset,
+    /// Begin staging a configuration write (mutating).
+    CfgStageBegin {
+        /// Total size of the configuration block to write.
+        total_bytes: u32,
+        /// CRC-32 of the complete configuration block.
+        crc32: u32,
+    },
+    /// Write one chunk to the configuration staging file (mutating).
+    CfgStageWrite {
+        /// Byte offset within the configuration block.
+        offset: u32,
+        /// Chunk bytes, `1..=MAX_CHUNK_BYTES`.
+        data: Vec<u8>,
+    },
+    /// Validate, replace and atomically commit the configuration (mutating).
+    CfgStageCommit,
+    /// Discard the configuration staging file (mutating).
+    CfgStageAbort,
 }
 
 impl Command {
@@ -239,6 +277,13 @@ impl Command {
             Self::CalStageWrite { .. } => "CAL STAGE WRITE",
             Self::CalStageCommit => "CAL STAGE COMMIT",
             Self::CalStageAbort => "CAL STAGE ABORT",
+            Self::CfgStatus => "CFG STATUS",
+            Self::CfgRead { .. } => "CFG READ",
+            Self::CfgReset => "CFG RESET",
+            Self::CfgStageBegin { .. } => "CFG STAGE BEGIN",
+            Self::CfgStageWrite { .. } => "CFG STAGE WRITE",
+            Self::CfgStageCommit => "CFG STAGE COMMIT",
+            Self::CfgStageAbort => "CFG STAGE ABORT",
         }
     }
 
@@ -254,6 +299,11 @@ impl Command {
                 | Self::CalStageWrite { .. }
                 | Self::CalStageCommit
                 | Self::CalStageAbort
+                | Self::CfgReset
+                | Self::CfgStageBegin { .. }
+                | Self::CfgStageWrite { .. }
+                | Self::CfgStageCommit
+                | Self::CfgStageAbort
         )
     }
 
@@ -301,6 +351,44 @@ impl Command {
             }
             Self::CalStageCommit => Ok("CAL STAGE COMMIT".to_owned()),
             Self::CalStageAbort => Ok("CAL STAGE ABORT".to_owned()),
+            Self::CfgStatus => Ok("CFG STATUS".to_owned()),
+            Self::CfgRead { offset, length } => {
+                if *length == 0 || usize::from(*length) > MAX_CHUNK_BYTES {
+                    return Err(ProtocolError::BadArguments(format!(
+                        "CFG READ length must be 1..={MAX_CHUNK_BYTES}"
+                    )));
+                }
+                if offset.checked_add(u32::from(*length)).is_none() {
+                    return Err(ProtocolError::BadArguments(
+                        "CFG READ offset+length overflows".to_owned(),
+                    ));
+                }
+                Ok(format!("CFG READ {offset} {length}"))
+            }
+            Self::CfgReset => Ok("CFG RESET".to_owned()),
+            Self::CfgStageBegin { total_bytes, crc32 } => {
+                if *total_bytes == 0 || *total_bytes > MAX_STAGED_CONFIG_BYTES {
+                    return Err(ProtocolError::BadArguments(format!(
+                        "CFG STAGE BEGIN total_bytes must be 1..={MAX_STAGED_CONFIG_BYTES}"
+                    )));
+                }
+                Ok(format!("CFG STAGE BEGIN {total_bytes} {crc32:08X}"))
+            }
+            Self::CfgStageWrite { offset, data } => {
+                if data.is_empty() || data.len() > MAX_CHUNK_BYTES {
+                    return Err(ProtocolError::BadArguments(format!(
+                        "CFG STAGE WRITE data must be 1..={MAX_CHUNK_BYTES} bytes"
+                    )));
+                }
+                if offset.checked_add(data.len() as u32).is_none() {
+                    return Err(ProtocolError::BadArguments(
+                        "CFG STAGE WRITE offset+length overflows".to_owned(),
+                    ));
+                }
+                Ok(format!("CFG STAGE WRITE {offset} {}", encode_hex(data)))
+            }
+            Self::CfgStageCommit => Ok("CFG STAGE COMMIT".to_owned()),
+            Self::CfgStageAbort => Ok("CFG STAGE ABORT".to_owned()),
         }
     }
 
@@ -331,7 +419,27 @@ impl Command {
             }),
             ["CAL", "STAGE", "COMMIT"] => Ok(Self::CalStageCommit),
             ["CAL", "STAGE", "ABORT"] => Ok(Self::CalStageAbort),
-            [first, ..] if !matches!(*first, "PING" | "INFO" | "STATUS" | "CAL") => {
+            ["CFG", "STATUS"] => Ok(Self::CfgStatus),
+            ["CFG", "READ", offset, length] => Ok(Self::CfgRead {
+                offset: parse_u32(offset, "CFG READ offset")?,
+                length: parse_u32(length, "CFG READ length").and_then(|value| {
+                    u16::try_from(value).map_err(|_| {
+                        ProtocolError::BadArguments("CFG READ length is out of range".to_owned())
+                    })
+                })?,
+            }),
+            ["CFG", "RESET"] => Ok(Self::CfgReset),
+            ["CFG", "STAGE", "BEGIN", total_bytes, crc32] => Ok(Self::CfgStageBegin {
+                total_bytes: parse_u32(total_bytes, "CFG STAGE BEGIN total_bytes")?,
+                crc32: parse_hex_u32(crc32, "CFG STAGE BEGIN crc32")?,
+            }),
+            ["CFG", "STAGE", "WRITE", offset, data] => Ok(Self::CfgStageWrite {
+                offset: parse_u32(offset, "CFG STAGE WRITE offset")?,
+                data: decode_hex(data)?,
+            }),
+            ["CFG", "STAGE", "COMMIT"] => Ok(Self::CfgStageCommit),
+            ["CFG", "STAGE", "ABORT"] => Ok(Self::CfgStageAbort),
+            [first, ..] if !matches!(*first, "PING" | "INFO" | "STATUS" | "CAL" | "CFG") => {
                 Err(ProtocolError::UnknownCommand((*first).to_owned()))
             }
             _ => Err(ProtocolError::BadArguments(format!(
@@ -643,6 +751,22 @@ mod tests {
             },
             Command::CalStageCommit,
             Command::CalStageAbort,
+            Command::CfgStatus,
+            Command::CfgRead {
+                offset: 0,
+                length: MAX_CHUNK_BYTES as u16,
+            },
+            Command::CfgReset,
+            Command::CfgStageBegin {
+                total_bytes: MAX_STAGED_CONFIG_BYTES,
+                crc32: 0xDEAD_BEEF,
+            },
+            Command::CfgStageWrite {
+                offset: 64,
+                data: (0..MAX_CHUNK_BYTES as u8).collect(),
+            },
+            Command::CfgStageCommit,
+            Command::CfgStageAbort,
         ];
         for command in commands {
             let line = encode_request(7, &command).expect("encode request");
@@ -802,6 +926,24 @@ mod tests {
             Command::parse("PING extra"),
             Err(ProtocolError::BadArguments(_))
         ));
+        assert!(matches!(
+            Command::parse("CFG READ 0 0").expect("parsed").validate(),
+            Err(ProtocolError::BadArguments(_))
+        ));
+        assert!(matches!(
+            Command::parse("CFG STAGE BEGIN 257 00000000")
+                .expect("parsed")
+                .validate(),
+            Err(ProtocolError::BadArguments(_))
+        ));
+        assert!(matches!(
+            Command::parse("CFG STAGE WRITE 0 ABC"),
+            Err(ProtocolError::BadArguments(_))
+        ));
+        assert!(matches!(
+            Command::parse("CFG BOGUS"),
+            Err(ProtocolError::BadArguments(_))
+        ));
 
         for read_only in [
             Command::Ping,
@@ -809,6 +951,11 @@ mod tests {
             Command::Status,
             Command::CalStatus,
             Command::CalRead {
+                offset: 0,
+                length: 16,
+            },
+            Command::CfgStatus,
+            Command::CfgRead {
                 offset: 0,
                 length: 16,
             },
@@ -827,6 +974,17 @@ mod tests {
             },
             Command::CalStageCommit,
             Command::CalStageAbort,
+            Command::CfgReset,
+            Command::CfgStageBegin {
+                total_bytes: 84,
+                crc32: 0,
+            },
+            Command::CfgStageWrite {
+                offset: 0,
+                data: vec![1, 2, 3],
+            },
+            Command::CfgStageCommit,
+            Command::CfgStageAbort,
         ] {
             assert!(mutating.is_mutating());
         }
@@ -849,6 +1007,16 @@ mod tests {
             ),
             ("CADM v1 9 CAL STAGE COMMIT", "7340"),
             ("CADM v1 10 CAL STAGE ABORT", "3DD6"),
+            ("CADM v1 11 CFG STATUS", "8825"),
+            ("CADM v1 12 CFG READ 0 16", "1925"),
+            ("CADM v1 13 CFG RESET", "B459"),
+            ("CADM v1 14 CFG STAGE BEGIN 84 DDC0FE0B", "22DC"),
+            (
+                "CADM v1 15 CFG STAGE WRITE 0 434D434601005400CDCC4C3DCDCC4C3D0000404060EA0000",
+                "D574",
+            ),
+            ("CADM v1 16 CFG STAGE COMMIT", "681B"),
+            ("CADM v1 17 CFG STAGE ABORT", "FB81"),
             ("CADM v1 1 OK PING", "9321"),
             (
                 "CADM v1 2 OK INFO proto=1 fw=0.3.0-dev board=rp2040 caps=debug_stream,led,cal_status,cal_read,cal_start,cal_stage",
@@ -874,6 +1042,12 @@ mod tests {
                 "11BE",
             ),
             ("CADM v1 10 OK CAL STAGE ABORT", "77C9"),
+            (
+                "CADM v1 11 OK CFG STATUS present=1 bytes=84 crc32=DDC0FE0B source=stored",
+                "B6DA",
+            ),
+            ("CADM v1 13 OK CFG RESET source=factory", "B373"),
+            ("CADM v1 14 OK CFG STAGE BEGIN next=0", "4445"),
             (
                 "CADM v1 5 ERR out_of_range offset=32 len=16 total=36",
                 "4149",
@@ -947,6 +1121,24 @@ mod tests {
             Command::parse("CAL STAGE BEGIN 4097 00000000")
                 .expect("parsed")
                 .validate(),
+            Err(ProtocolError::BadArguments(_))
+        ));
+
+        let max_cfg = Command::CfgStageBegin {
+            total_bytes: MAX_STAGED_CONFIG_BYTES,
+            crc32: 0,
+        };
+        assert!(max_cfg.validate().is_ok());
+        let too_big_cfg = Command::CfgStageBegin {
+            total_bytes: MAX_STAGED_CONFIG_BYTES + 1,
+            crc32: 0,
+        };
+        assert!(matches!(
+            too_big_cfg.encode_body(),
+            Err(ProtocolError::BadArguments(_))
+        ));
+        assert!(matches!(
+            too_big_cfg.validate(),
             Err(ProtocolError::BadArguments(_))
         ));
     }

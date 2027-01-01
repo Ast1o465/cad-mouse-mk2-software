@@ -646,6 +646,104 @@ pub fn parse_cal_read(reply: &Reply) -> Result<CalReadReply, ReplyParseError> {
     })
 }
 
+/// Source of the active configuration reported by `CFG STATUS`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CfgSource {
+    /// A valid stored `/config.bin` is active.
+    Stored,
+    /// No stored configuration (or an invalid one) is present; factory
+    /// defaults are active.
+    Factory,
+}
+
+/// Parsed `OK CFG STATUS ...` reply.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CfgStatusReply {
+    /// Whether `/config.bin` exists on the device.
+    pub present: bool,
+    /// Stored configuration size in bytes (`0` when absent).
+    pub bytes: u32,
+    /// CRC-32 of the stored configuration (`0` when absent).
+    pub crc32: u32,
+    /// Active configuration source.
+    pub source: CfgSource,
+}
+
+/// Parses an `OK CFG STATUS ...` reply.
+pub fn parse_cfg_status(reply: &Reply) -> Result<CfgStatusReply, ReplyParseError> {
+    require_command(reply, "CFG STATUS")?;
+    let present = parse_flag(reply, "present")?;
+    let bytes = parse_u32_field(reply, "bytes")?;
+    let crc32 = parse_hex8_field(reply, "crc32")?;
+    let source = match required(reply, "source")? {
+        "stored" => CfgSource::Stored,
+        "factory" => CfgSource::Factory,
+        value => {
+            return Err(ReplyParseError::InvalidValue {
+                name: "source",
+                value: value.to_owned(),
+            });
+        }
+    };
+    Ok(CfgStatusReply {
+        present,
+        bytes,
+        crc32,
+        source,
+    })
+}
+
+/// Parsed `OK CFG READ ...` reply.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CfgReadReply {
+    /// Offset of this chunk within `/config.bin`.
+    pub offset: u32,
+    /// Number of bytes returned in `data`.
+    pub len: u32,
+    /// Size of the complete configuration file.
+    pub total: u32,
+    /// CRC-32 of the complete configuration file.
+    pub crc32: u32,
+    /// Chunk bytes decoded from the `data` hex field.
+    pub data: Vec<u8>,
+}
+
+/// Parses an `OK CFG READ ...` reply.
+pub fn parse_cfg_read(reply: &Reply) -> Result<CfgReadReply, ReplyParseError> {
+    require_command(reply, "CFG READ")?;
+    let offset = parse_u32_field(reply, "offset")?;
+    let len = parse_u32_field(reply, "len")?;
+    let total = parse_u32_field(reply, "total")?;
+    let crc32 = parse_hex8_field(reply, "crc32")?;
+    let data_text = required(reply, "data")?;
+    if len == 0 || len as usize > MAX_CHUNK_BYTES {
+        return Err(ReplyParseError::InvalidValue {
+            name: "len",
+            value: len.to_string(),
+        });
+    }
+    let data = decode_hex_field(data_text, "data")?;
+    if data.len() != len as usize {
+        return Err(ReplyParseError::InvalidValue {
+            name: "data",
+            value: data_text.to_owned(),
+        });
+    }
+    if offset.checked_add(len).is_none_or(|end| end > total) {
+        return Err(ReplyParseError::InvalidValue {
+            name: "offset",
+            value: offset.to_string(),
+        });
+    }
+    Ok(CfgReadReply {
+        offset,
+        len,
+        total,
+        crc32,
+        data,
+    })
+}
+
 fn decode_hex_field(text: &str, name: &'static str) -> Result<Vec<u8>, ReplyParseError> {
     if text.is_empty() || !text.len().is_multiple_of(2) {
         return Err(ReplyParseError::InvalidValue {

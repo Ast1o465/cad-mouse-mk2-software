@@ -143,8 +143,10 @@ Firmware, board and capability identification. Required reply fields:
 | `caps` | Comma-separated capability tokens; unknown tokens are ignored by the host. |
 
 Capability tokens for v1: `debug_stream`, `led`, `cal_status`, `cal_read`,
-`cal_start`, `cal_stage` (all six are advertised by the development firmware
-handler and by the simulated device). The request/reply client state machine lives in
+`cal_start`, `cal_stage` (advertised by the development firmware handler and by
+the simulated device), plus `cfg` for the host-model-only configuration block
+(advertised by the simulated device only; no firmware implements it yet). The
+request/reply client state machine lives in
 `cad-mouse-core::proto_client` (sequence allocation/wrap, one in-flight request,
 500 ms timeout, explicit confirmation gate for mutating commands, reply matching
 and typed `INFO`/`STATUS`/`CAL STATUS`/`CAL READ` parsers, covered by 8
@@ -287,6 +289,8 @@ just been interacting with a staging flow (not blindly on connect).
 | `no_stage` | No restore stage is open. |
 | `stage_incomplete` | Commit attempted before all announced bytes arrived. |
 | `stage_crc_mismatch` | Staged image CRC-32 differs from `CAL STAGE BEGIN`. |
+| `no_config` | No `/config.bin` exists. |
+| `invalid_config` | Staged configuration failed magic/version/CRC-32/range validation. |
 | `storage_error` | LittleFS open/read/write/rename failure. |
 | `calibration_failed` | Calibration collection/optimization failed; old file kept. |
 | `internal` | Unexpected firmware error. |
@@ -412,7 +416,7 @@ actual encoded frames: `CAL STATUS` → chunked backup `CAL READ` → verified
 `assemble_backup`; restore planning and confirmed staged upload → verified
 commit; tampered-CRC, incomplete-commit and abort cases all leaving the mock
 device's existing calibration bytes unchanged; and invalid image/backup
-rejection. Workspace total is 185 tests (110 core + 75 studio); the core
+rejection. Workspace total is 193 tests (117 core + 76 studio); the core
 protocol/model tests use mock devices only and no hardware has run the protocol
 yet.
 
@@ -441,14 +445,17 @@ with the serial port:
 ### Simulated CADM device
 
 The `SIMULATED` serial port answers `PING`, `INFO`, `STATUS`, `CAL STATUS`,
-`CAL READ`, `CAL START` and the full `CAL STAGE BEGIN/WRITE/COMMIT/ABORT` flow.
-Its `INFO` advertises `debug_stream,led,cal_status,cal_read,cal_start,cal_stage`
-and `fw=0.4.0-dev`; it starts with a synthetic 36-byte calibration image, enforces
-sequential offsets, size and CRC-32 at commit, rejects a second `CAL START` with
-busy until the port is reopened, and treats `ABORT` as idempotent. Failed or
-aborted stages discard only the staged data and leave the current calibration
-bytes unchanged. Simulated calibration state survives closing and reopening the
-simulated port within the same worker session.
+`CAL READ`, `CAL START`, the full `CAL STAGE BEGIN/WRITE/COMMIT/ABORT` flow, and
+the `CFG` block (`CFG STATUS`, `CFG READ`, `CFG RESET`, `CFG STAGE ...`).
+Its `INFO` advertises
+`debug_stream,led,cal_status,cal_read,cal_start,cal_stage,cfg` and
+`fw=0.4.0-dev`; it starts with a synthetic 36-byte calibration image and a stored
+84-byte configuration block containing the factory defaults, enforces sequential
+offsets, size, CRC-32 and block validation at commit, rejects a second
+`CAL START` with busy until the port is reopened, and treats `ABORT` as
+idempotent. Failed or aborted stages discard only the staged data and leave the
+current calibration/config bytes unchanged. Reconnecting resets the simulator to
+its defaults.
 
 ### Device & Calibration tab
 
@@ -556,14 +563,71 @@ firmware handler and explicit consent.
   `CAL STAGE WRITE`/`COMMIT`/`ABORT` for 30 s (`kStageIdleTimeoutMs`, enforced by
   `Handler::poll(now)` in the main loop) without touching `/calibration.bin`.
 
-## Reserved for phase 5 (not part of v1)
+## Configuration block `CFG` (host model and simulated device; firmware pending)
 
-A small validated configuration block would use the same framing with new
-`CFG ...` commands (for example `CFG STATUS`, `CFG READ`, `CFG STAGE ...`) and
-would be advertised via a new `INFO caps` token. `v1` hosts must reject or ignore
-unknown commands/capabilities; no configuration commands are implemented or
-accepted in v1. `AXIS_LIMIT` remains fixed in the HID report descriptor and is
-not runtime-editable.
+The validated `/config.bin` block is specified here and implemented on the host
+(`cad-mouse-core::proto` / `proto_client` / `proto_cfg`) and in the simulated
+serial device only. **No firmware implements `CFG` yet**; a real device answers
+`unknown_command` until a separate development build adds the block with explicit
+user consent. `CFG` is advertised by the `cfg` capability token, which hosts must
+check before using the workflow.
+
+Commands:
+
+- `CFG STATUS` (RO) → `OK CFG STATUS present=<0|1> bytes=<n> crc32=<hex8> source=<stored|factory>`.
+  `source=stored` only when `/config.bin` exists and decodes as a valid block;
+  missing or corrupt files report `source=factory` (the device runs factory
+  defaults).
+- `CFG READ <offset> <length>` (RO, `1..=64` bytes) → same shape as `CAL READ`:
+  `OK CFG READ offset=<n> len=<n> total=<n> crc32=<hex8> data=<hex>`, with
+  errors `no_config`, `out_of_range`, `bad_args`.
+- `CFG RESET` (MUT) → erases `/config.bin` and restores factory defaults:
+  `OK CFG RESET source=factory`; errors `busy`, `stage_active`, `storage_error`.
+- `CFG STAGE BEGIN <total_bytes> <crc32hex8>` (MUT, `1..=256` bytes) →
+  `OK CFG STAGE BEGIN next=0`; errors `bad_args`, `stage_active`, `busy`,
+  `storage_error`.
+- `CFG STAGE WRITE <offset> <hex>` (MUT, sequential `1..=64`-byte chunks) →
+  `OK CFG STAGE WRITE next=<n>`; errors `bad_args`, `out_of_range`, `no_stage`,
+  `storage_error`.
+- `CFG STAGE COMMIT` (MUT) → verifies size, CRC-32 and block validation, then
+  atomically replaces `/config.bin`: `OK CFG STAGE COMMIT bytes=<n> crc32=<hex8>`;
+  on failure (`stage_incomplete`, `stage_crc_mismatch`, `invalid_config`,
+  `no_stage`, `storage_error`) discards the stage and leaves any stored config
+  byte-for-byte intact.
+- `CFG STAGE ABORT` (MUT) → discards the stage, idempotent, never touches
+  `/config.bin`.
+
+Version 1 block layout (84 bytes, little-endian):
+
+| Offset | Size | Field |
+| --- | --- | --- |
+| 0 | 4 | magic `CMCF` |
+| 4 | 2 | format version (`1`) |
+| 6 | 2 | total block length (`84`) |
+| 8 | 4 | deadzone translation threshold (`f32`, `0.0..=0.5`) |
+| 12 | 4 | deadzone rotation threshold (`f32`, `0.0..=0.5`) |
+| 16 | 4 | isolation power (`f32`, `0.25..=8.0`) |
+| 20 | 4 | sleep timeout in ms (`u32`, `1000..=3600000`) |
+| 24 | 48 | 12 normalization limits (`f32`, `0.05..=100.0`): `x_max, x_min, y_max, y_min, z_max, z_min, rx_max, rx_min, ry_max, ry_min, rz_max, rz_min` |
+| 72 | 6 | `axis_map` (permutation of `0..=5`) |
+| 78 | 1 | `axis_invert` bitmask (bits 0..=5; bits 6..=7 must be 0) |
+| 79 | 1 | reserved (must be 0) |
+| 80 | 4 | CRC-32/IEEE of bytes `0..80` |
+
+Factory defaults match `firmware/include/config.h` (`deadzone_translation=0.05`,
+`deadzone_rotation=0.05`, `isolation_power=3.0`, `sleep_timeout_ms=60000`, the
+`NORMALIZATION_*` limits, identity `axis_map`, `axis_invert=0`). `AXIS_LIMIT`
+remains fixed in the HID report descriptor and is not runtime-editable.
+
+`cad-mouse-core::proto_cfg` provides `CfgBlock` (validate/encode/decode with
+magic, version, length, CRC-32 and range/permutation checks; corruption or invalid
+fields are rejected so callers fall back to factory defaults),
+`build_cfg_write_plan` (staged commands, all mutating and confirmation-gated),
+`build_cfg_backup_requests` and `assemble_cfg_backup`; unit tests include a
+mock-device backup/write/reject/reset flow. A GUI tab for `CFG` is not added yet.
+
+`v1` hosts reject or ignore unknown commands/capabilities; firmware without the
+`cfg` capability must not receive `CFG` requests.
 
 The PC-side **Profiles (PC)** tab is independent of this protocol: it stores
 host-only axis remapping and per-application rules in a local JSON file and

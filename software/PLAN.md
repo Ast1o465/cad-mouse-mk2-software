@@ -700,6 +700,21 @@ Connect requests are ignored while opening (`7eceed2`). CI workflow
 `.github/workflows/ci.yml` runs fmt, clippy `-D warnings` and workspace tests on
 Windows and Linux. Workspace is green at 185 tests (110 core + 75 studio).
 
+**Status notes (host-side `CFG` block model, Phase 3 step 2 host side, 2027-01-01):**
+done without firmware changes, flashing or GUI launch. `cad-mouse-core::proto_cfg`
+implements the validated version 1 `/config.bin` layout (magic `CMCF`, version,
+length, CRC-32, f32/u32 range checks, axis permutation/invert mask, factory
+defaults matching `config.h`), staged write planning, chunked backup requests and
+verified backup assembly, with a mock-device backup/write/reject/reset test.
+`proto` adds `CFG STATUS`, `CFG READ`, `CFG RESET`, `CFG STAGE BEGIN/WRITE/COMMIT/ABORT`,
+the `no_config`/`invalid_config` error codes and `MAX_STAGED_CONFIG_BYTES=256`;
+`proto_client` adds typed `CfgStatusReply`/`CfgReadReply` parsers and `CfgSource`;
+the simulated serial device advertises `cfg` and implements the flow with
+commit-time block validation and reset. All config mutations require the
+confirmation gate. Workspace is green at 193 tests (117 core + 76 studio), fmt and
+clippy `-D warnings` clean. The firmware `CFG` handler and a GUI tab remain
+pending (firmware work requires explicit consent).
+
 **Status notes (patch release `v0.6.1`, 2026-12-29):** the new CI workflow passed on
 its first run (run `52283215108`, Windows and Ubuntu jobs green). Workspace version
 bumped to `0.6.1` so published binaries include every High and Medium/Low review
@@ -743,6 +758,7 @@ firmware build, unchanged from `v0.6.0`). CI on the branch and tag also passed
    locally without hardware as of 2026-12-29 (see Phase 1 status notes). Nothing
    has been flashed. The remaining Phase 1 step 6 hardware session (read-only
    status, verified backup, confirmed restore, abort/tamper leaves calibration
-   intact) requires explicit user consent, as do Phase 3 step 2 (firmware `CFG`
-   block, release `0.5.0`), Phase 5 soak hardening, and interactive acceptance of
-   the Profiles and Firmware Update tabs.
+   intact) requires explicit user consent, as do the firmware side of Phase 3
+   step 2 (`CFG` block; host model and simulated device are done, release
+   `0.5.0`), Phase 5 soak hardening, and interactive acceptance of the Profiles
+   and Firmware Update tabs.

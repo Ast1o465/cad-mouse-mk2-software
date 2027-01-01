@@ -14,6 +14,7 @@ use cad_mouse_core::proto::{
     Command, MessageKind, ProtocolError, decode_line, encode_error, encode_ok, error_codes,
 };
 use cad_mouse_core::proto_calibration::crc32;
+use cad_mouse_core::proto_cfg::CfgBlock;
 use cad_mouse_core::proto_client::{
     ClientError, DeviceError, LineOutcome, OutgoingRequest, PendingRequest, ProtocolClient, Reply,
 };
@@ -961,20 +962,27 @@ struct SimCadmStage {
 /// Mirrors the mock device used by `proto_calibration` tests: a default 36-byte
 /// calibration image, read-only status/reads, a staged restore whose failures
 /// discard only the staging file, and `CAL START` entering a busy calibration
-/// state. Reopening the simulated port resets it.
+/// state. It also holds a stored `/config.bin` (factory defaults initially)
+/// and implements the `CFG` block, including commit-time validation and reset.
+/// Reopening the simulated port resets it.
 #[derive(Debug)]
 struct SimCadmDevice {
     calibration: Option<Vec<u8>>,
     stage: Option<SimCadmStage>,
     calibrating: bool,
+    config: Option<Vec<u8>>,
+    cfg_stage: Option<SimCadmStage>,
 }
 
 impl SimCadmDevice {
     fn new() -> Self {
+        let config = CfgBlock::factory_defaults().encode().ok();
         Self {
             calibration: Some(simulated_default_calibration()),
             stage: None,
             calibrating: false,
+            config,
+            cfg_stage: None,
         }
     }
 
@@ -1139,11 +1147,123 @@ impl SimCadmDevice {
                 self.stage = None;
                 sim_ok_frame(seq, "CAL STAGE ABORT")
             }
+            Command::CfgStatus => match &self.config {
+                Some(data) => {
+                    let source = if CfgBlock::decode(data).is_ok() {
+                        "stored"
+                    } else {
+                        "factory"
+                    };
+                    sim_ok_frame(
+                        seq,
+                        &format!(
+                            "CFG STATUS present=1 bytes={} crc32={:08X} source={source}",
+                            data.len(),
+                            crc32(data)
+                        ),
+                    )
+                }
+                None => sim_ok_frame(
+                    seq,
+                    "CFG STATUS present=0 bytes=0 crc32=00000000 source=factory",
+                ),
+            },
+            Command::CfgRead { offset, length } => {
+                let Some(data) = &self.config else {
+                    return sim_error_frame(seq, error_codes::NO_CONFIG, "");
+                };
+                let start = offset as usize;
+                let end = start + usize::from(length);
+                if end > data.len() {
+                    return sim_error_frame(
+                        seq,
+                        error_codes::OUT_OF_RANGE,
+                        &format!("offset={offset} len={length} total={}", data.len()),
+                    );
+                }
+                let chunk = &data[start..end];
+                sim_ok_frame(
+                    seq,
+                    &format!(
+                        "CFG READ offset={offset} len={} total={} crc32={:08X} data={}",
+                        chunk.len(),
+                        data.len(),
+                        crc32(data),
+                        encode_sim_hex(chunk)
+                    ),
+                )
+            }
+            Command::CfgReset => {
+                if self.calibrating {
+                    return sim_error_frame(seq, error_codes::BUSY, "");
+                }
+                if self.cfg_stage.is_some() {
+                    return sim_error_frame(seq, error_codes::STAGE_ACTIVE, "");
+                }
+                self.config = None;
+                sim_ok_frame(seq, "CFG RESET source=factory")
+            }
+            Command::CfgStageBegin { total_bytes, crc32 } => {
+                if self.cfg_stage.is_some() {
+                    return sim_error_frame(seq, error_codes::STAGE_ACTIVE, "");
+                }
+                if self.calibrating || self.stage.is_some() {
+                    return sim_error_frame(seq, error_codes::BUSY, "");
+                }
+                self.cfg_stage = Some(SimCadmStage {
+                    total_bytes,
+                    crc32,
+                    data: Vec::with_capacity(total_bytes as usize),
+                });
+                sim_ok_frame(seq, "CFG STAGE BEGIN next=0")
+            }
+            Command::CfgStageWrite { offset, data } => {
+                let Some(stage) = self.cfg_stage.as_mut() else {
+                    return sim_error_frame(seq, error_codes::NO_STAGE, "");
+                };
+                let next = offset.checked_add(data.len() as u32);
+                if offset != stage.data.len() as u32
+                    || next.is_none_or(|next| next > stage.total_bytes)
+                {
+                    return sim_error_frame(
+                        seq,
+                        error_codes::OUT_OF_RANGE,
+                        &format!("offset={offset}"),
+                    );
+                }
+                stage.data.extend_from_slice(&data);
+                sim_ok_frame(seq, &format!("CFG STAGE WRITE next={}", stage.data.len()))
+            }
+            Command::CfgStageCommit => {
+                let Some(stage) = self.cfg_stage.take() else {
+                    return sim_error_frame(seq, error_codes::NO_STAGE, "");
+                };
+                if stage.data.len() != stage.total_bytes as usize {
+                    return sim_error_frame(seq, error_codes::STAGE_INCOMPLETE, "");
+                }
+                let actual = crc32(&stage.data);
+                if actual != stage.crc32 {
+                    return sim_error_frame(seq, error_codes::STAGE_CRC_MISMATCH, "");
+                }
+                if CfgBlock::decode(&stage.data).is_err() {
+                    return sim_error_frame(seq, error_codes::INVALID_CONFIG, "");
+                }
+                let bytes = stage.data.len();
+                self.config = Some(stage.data);
+                sim_ok_frame(
+                    seq,
+                    &format!("CFG STAGE COMMIT bytes={bytes} crc32={actual:08X}"),
+                )
+            }
+            Command::CfgStageAbort => {
+                self.cfg_stage = None;
+                sim_ok_frame(seq, "CFG STAGE ABORT")
+            }
         }
     }
 }
 
-const SIM_CADM_INFO: &str = "INFO proto=1 fw=0.4.0-dev board=rp2040 caps=debug_stream,led,cal_status,cal_read,cal_start,cal_stage";
+const SIM_CADM_INFO: &str = "INFO proto=1 fw=0.4.0-dev board=rp2040 caps=debug_stream,led,cal_status,cal_read,cal_start,cal_stage,cfg";
 
 fn simulated_default_calibration() -> Vec<u8> {
     // Current `/calibration.bin`: float[3] magnetic moments + float[6] offsets
@@ -2311,7 +2431,8 @@ mod tests {
                 "cal_status",
                 "cal_read",
                 "cal_start",
-                "cal_stage"
+                "cal_stage",
+                "cfg"
             ]
         );
 
@@ -2399,6 +2520,144 @@ mod tests {
     }
 
     #[test]
+    fn simulated_cadm_cfg_backup_write_and_reset_round_trip() {
+        use cad_mouse_core::proto_cfg::{
+            Normalization, assemble_cfg_backup, build_cfg_backup_requests, build_cfg_write_plan,
+        };
+        use cad_mouse_core::proto_client::{CfgSource, parse_cfg_read, parse_cfg_status};
+
+        let mut device = SimCadmDevice::new();
+        let mut router = CadmRouter::new();
+
+        let status = parse_cfg_status(&expect_sim_reply(sim_exchange(
+            &mut router,
+            &mut device,
+            CadmRequest::Read(Command::CfgStatus),
+            10,
+        )))
+        .expect("CFG STATUS reply");
+        assert!(status.present);
+        assert_eq!(status.bytes, 84);
+        assert_eq!(status.source, CfgSource::Stored);
+        assert_eq!(
+            status.crc32,
+            crc32(
+                &CfgBlock::factory_defaults()
+                    .encode()
+                    .expect("encode defaults")
+            )
+        );
+
+        let requests = build_cfg_backup_requests(status.bytes).expect("backup requests");
+        let mut chunks = Vec::new();
+        for (index, command) in requests.into_iter().enumerate() {
+            let reply = expect_sim_reply(sim_exchange(
+                &mut router,
+                &mut device,
+                CadmRequest::Read(command),
+                20 + index as u64,
+            ));
+            chunks.push(parse_cfg_read(&reply).expect("CFG READ reply"));
+        }
+        let backup = assemble_cfg_backup(&chunks).expect("assemble config backup");
+        assert_eq!(
+            CfgBlock::decode(&backup).expect("decode backup"),
+            CfgBlock::factory_defaults()
+        );
+
+        let updated = CfgBlock {
+            deadzone_translation: 0.1,
+            deadzone_rotation: 0.2,
+            isolation_power: 2.0,
+            sleep_timeout_ms: 120_000,
+            normalization: Normalization {
+                x_max: 2.0,
+                z_min: 1.8,
+                ..Normalization::default()
+            },
+            axis_map: [1, 0, 2, 3, 5, 4],
+            axis_invert: 0x05,
+        };
+        let plan = build_cfg_write_plan(&updated).expect("write plan");
+        for (index, command) in plan.commands.into_iter().enumerate() {
+            let reply = expect_sim_reply(sim_exchange(
+                &mut router,
+                &mut device,
+                CadmRequest::Confirmed(command),
+                100 + index as u64,
+            ));
+            if index == 0 {
+                assert_eq!(reply.command.name(), "CFG STAGE BEGIN");
+                assert_eq!(reply.fields.get("next").map(String::as_str), Some("0"));
+            }
+        }
+        assert!(device.cfg_stage.is_none());
+        let status = parse_cfg_status(&expect_sim_reply(sim_exchange(
+            &mut router,
+            &mut device,
+            CadmRequest::Read(Command::CfgStatus),
+            120,
+        )))
+        .expect("CFG STATUS reply");
+        assert_eq!(status.crc32, plan.crc32);
+        assert_eq!(
+            CfgBlock::decode(device.config.as_deref().expect("stored config"))
+                .expect("decode stored"),
+            updated
+        );
+
+        // Abort discards a partial stage without touching the stored config.
+        expect_sim_reply(sim_exchange(
+            &mut router,
+            &mut device,
+            CadmRequest::Confirmed(Command::CfgStageBegin {
+                total_bytes: 84,
+                crc32: 0,
+            }),
+            130,
+        ));
+        expect_sim_reply(sim_exchange(
+            &mut router,
+            &mut device,
+            CadmRequest::Confirmed(Command::CfgStageAbort),
+            131,
+        ));
+        assert!(device.cfg_stage.is_none());
+        assert_eq!(
+            CfgBlock::decode(device.config.as_deref().expect("stored config"))
+                .expect("decode stored"),
+            updated
+        );
+
+        expect_sim_reply(sim_exchange(
+            &mut router,
+            &mut device,
+            CadmRequest::Confirmed(Command::CfgReset),
+            140,
+        ));
+        assert!(device.config.is_none());
+        let status = parse_cfg_status(&expect_sim_reply(sim_exchange(
+            &mut router,
+            &mut device,
+            CadmRequest::Read(Command::CfgStatus),
+            141,
+        )))
+        .expect("CFG STATUS reply");
+        assert!(!status.present);
+        assert_eq!(status.source, CfgSource::Factory);
+        let error = expect_sim_device_error(sim_exchange(
+            &mut router,
+            &mut device,
+            CadmRequest::Read(Command::CfgRead {
+                offset: 0,
+                length: 16,
+            }),
+            142,
+        ));
+        assert_eq!(error.code, error_codes::NO_CONFIG);
+    }
+
+    #[test]
     fn simulated_cadm_mutating_requests_need_confirmation() {
         let mut device = SimCadmDevice::new();
         let original = device.calibration.clone().expect("default calibration");
@@ -2416,6 +2675,17 @@ mod tests {
             },
             Command::CalStageCommit,
             Command::CalStageAbort,
+            Command::CfgReset,
+            Command::CfgStageBegin {
+                total_bytes: 84,
+                crc32: 0,
+            },
+            Command::CfgStageWrite {
+                offset: 0,
+                data: vec![1, 2, 3, 4],
+            },
+            Command::CfgStageCommit,
+            Command::CfgStageAbort,
         ];
         for command in mutating {
             match router.queue(CadmRequest::Read(command.clone()), 100) {

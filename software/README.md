@@ -535,7 +535,16 @@ The versioned protocol for calibration and status operations is specified in
   automatic. Until such a firmware is flashed, a real board running the stable
   firmware will not answer `CADM` queries; the tab reports the read timeout and
   changes nothing. Existing `DBG ...` / `LED ...` behavior is unchanged.
-- Workspace tests: 185 (110 core + 75 studio), all runnable without hardware;
+- Host-side `CFG` configuration model (`cad-mouse-core::proto_cfg`): version 1
+  84-byte `/config.bin` block with magic/version/length/CRC-32, range and axis
+  permutation validation, factory defaults matching `config.h`, staged write
+  planning, chunked backup assembly and mock-device tests. `CFG STATUS`,
+  `CFG READ`, `CFG RESET` and `CFG STAGE ...` are in the frame/command model
+  (mutations marked `is_mutating`), typed reply parsers are in `proto_client`,
+  and the simulated serial port advertises `cfg` and implements the full flow.
+  **No firmware implements `CFG` yet** and no GUI tab uses it; see
+  [`PROTOCOL.md`](./PROTOCOL.md#configuration-block-cfg-host-model-and-simulated-device-firmware-pending).
+- Workspace tests: 193 (117 core + 76 studio), all runnable without hardware;
   studio coverage includes an end-to-end simulated-serial calibration state-machine
   test. Interactive GUI acceptance on `--simulate-serial` was performed on
   2026-12-25 (status, verified backup and overwrite refusal, tampered-file
